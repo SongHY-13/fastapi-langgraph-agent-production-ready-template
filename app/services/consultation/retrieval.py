@@ -69,6 +69,7 @@ class RAGFlow:
     max_attempts: int = 1
     timeout: float = 4
     max_results: int = 5
+    rerank_id: str | None = None
 
     async def retrieve(self, query: str, scope: RetrievalScope) -> RetrievalResult:
         """Search only catalog-approved current document IDs, then map chunks back to catalog."""
@@ -103,6 +104,8 @@ class RAGFlow:
             "highlight": False,
             "include_knowledge_compilation": False,
         }
+        if self.rerank_id is not None:
+            payload["rerank_id"] = self.rerank_id
         url = self.base_url.rstrip("/") + "/api/v1/retrieval"
 
         @retry(

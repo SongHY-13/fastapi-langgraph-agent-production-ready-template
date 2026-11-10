@@ -6,7 +6,7 @@
 
 采用“LangGraph 主编排 + RAGFlow 受控检索工具”：本工程负责鉴权、风险分流、咨询生成、输出审核、引用、续聊与风险信号；RAGFlow 负责资料解析、索引和证据检索。人工工单及后续处置由平台负责。用户消息不直接交给 RAGFlow 的聊天助手独立作答，以免绕过本工程的风险与来源检查。
 
-截至核验时，官方发布列表同时包含 `v0.27.3` 和 `v1.0.0-rc3` 等分支。**客户/团队尚未选定部署版本**；本文仅以固定标签 `v0.27.3` 的资料验证接口形状，不将其认定为最终生产选型。接入前锁定 tag、commit、镜像 digest、Compose 文件、API/SDK 版本及模型配置，不能用 `main`、`dev` 文档或 `latest` 镜像作为验收基线。[官方发布列表](https://github.com/infiniflow/ragflow/releases)
+本页保留基于固定标签 `v0.27.3` 核验的接口形状。2026-11-09 已补充正式版 `v1.0.0` 的 ARM64 镜像、模型提供方和重排配置核验，见[客户部署说明](10-model-and-ragflow-deployment.md)。接入前锁定 tag、commit、镜像 digest、Compose 文件、API/SDK 版本及模型配置，按实际版本验收。[官方发布列表](https://github.com/infiniflow/ragflow/releases)
 
 ```mermaid
 flowchart LR

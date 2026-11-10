@@ -1,7 +1,6 @@
 """Scoped consultation HTTP and event transport."""
 
 from collections.abc import Callable, Coroutine
-from re import fullmatch
 from typing import Annotated, Any, override
 from uuid import uuid4
 
@@ -24,6 +23,7 @@ from app.schemas.consultation import (
 from app.services.consultation.events import sse_frames
 from app.services.consultation.generations import ConsultationRuntime
 from app.services.consultation.identity import PlatformAuthenticationRequired, PlatformPrincipal, authenticate_platform
+from app.services.consultation.network import LOOPBACK_NETWORKS, PlatformNetwork, platform_principal
 from app.services.consultation.repository import RepositoryError
 
 _ERRORS = {
@@ -84,17 +84,10 @@ async def _access(request: Request, authorization: str | None) -> tuple[Consulta
         raise PlatformAuthenticationRequired
     local_scope: tuple[str, str] | None = getattr(request.app.state, "consultation_local_scope", None)
     if local_scope is not None:
-        subjects = request.headers.getlist("x-consultation-subject")
-        if (
-            request.client is None
-            or request.client.host not in {"127.0.0.1", "::1"}
-            or "forwarded" in request.headers
-            or any(name.startswith("x-forwarded-") for name in request.headers)
-            or len(subjects) != 1
-            or fullmatch(r"[A-Za-z0-9._:-]{1,128}", subjects[0]) is None
-        ):
-            raise PlatformAuthenticationRequired
-        return runtime, PlatformPrincipal(*local_scope, subjects[0])
+        networks: tuple[PlatformNetwork, ...] = getattr(
+            request.app.state, "consultation_trusted_platform_cidrs", LOOPBACK_NETWORKS
+        )
+        return runtime, platform_principal(request, local_scope, networks)
     return runtime, await runtime.authenticate(authorization)
 
 

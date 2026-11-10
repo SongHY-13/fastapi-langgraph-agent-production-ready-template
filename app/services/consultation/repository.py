@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from pydantic import JsonValue, TypeAdapter
 
-from psycopg import AsyncConnection
+from psycopg import AsyncConnection, Error
 from psycopg.rows import DictRow, dict_row
 from psycopg.types.json import Jsonb
 
@@ -123,6 +123,7 @@ class GenerationLease:
     version: int
     history: tuple[tuple[str, str], ...] = ()
     regeneration_target: str | None = None
+    safety_history: tuple[str, ...] = ()
 
 
 _EVENT = TypeAdapter(GenerationEvent)
@@ -175,6 +176,22 @@ class ConsultationRepository:
     def __init__(self, dsn: str) -> None:
         """Use a PostgreSQL connection string for repository transactions."""
         self._dsn = dsn
+
+    async def safety_context(self, principal: PlatformPrincipal, session_id: str) -> tuple[str, ...]:
+        """Read recent user statements, including risk turns, within the verified scope."""
+        try:
+            async with await AsyncConnection[DictRow].connect(self._dsn, row_factory=dict_row) as conn:
+                cursor = await conn.execute(
+                    """SELECT left(t.text, 2000) AS text FROM consultation_turns t
+                       JOIN consultation_sessions s ON s.id = t.session_id
+                       WHERE s.caller_id = %s AND s.tenant_id = %s AND s.subject_id = %s
+                           AND s.platform_session_id = %s
+                       ORDER BY t.created_at DESC, t.id DESC LIMIT 6""",
+                    (principal.caller_id, principal.tenant_id, principal.subject_id, session_id),
+                )
+                return tuple(row["text"] for row in reversed(await cursor.fetchall()))
+        except Error:
+            raise RepositoryError("SERVICE_UNAVAILABLE") from None
 
     async def create_or_get(
         self,
@@ -402,6 +419,14 @@ class ConsultationRepository:
                 """,
                 (row["turn_id"],),
             )
+            answer_history = tuple((item["text"], item["answer"]) for item in reversed(await history.fetchall()))
+            safety_history = await conn.execute(
+                """SELECT left(prior.text, 2000) AS text FROM consultation_turns current_turn
+                   JOIN consultation_turns prior ON prior.session_id = current_turn.session_id
+                       AND (prior.created_at, prior.id) < (current_turn.created_at, current_turn.id)
+                   WHERE current_turn.id = %s ORDER BY prior.created_at DESC, prior.id DESC LIMIT 6""",
+                (row["turn_id"],),
+            )
             return GenerationLease(
                 row["id"],
                 row["session_id"],
@@ -412,8 +437,9 @@ class ConsultationRepository:
                 row["attachments"],
                 token,
                 row["state_version"],
-                tuple((item["text"], item["answer"]) for item in reversed(await history.fetchall())),
+                answer_history,
                 row["regeneration_target"],
+                tuple(item["text"] for item in reversed(await safety_history.fetchall())),
             )
 
     async def finish(

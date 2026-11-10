@@ -79,9 +79,13 @@ def compose_consultation(
     async def check_admission(
         principal: PlatformPrincipal, session_id: str, request: GenerationCreate
     ) -> RiskNotice | None:
+        history = await repository.safety_context(principal, session_id) if safety.contextual_classifier else ()
+        text_only = ConsultationTurn("admission", request.text, history=history)
         if not request.attachments:
-            return await workflow.check_admission(principal, session_id, request)
-        text_only = ConsultationTurn("admission", request.text)
+            decision = await safety.classify_input(text_only)
+            if decision.kind == "unavailable":
+                raise RepositoryError("SERVICE_UNAVAILABLE")
+            return decision.risk
         decision = await safety.classify_input(text_only) if request.text.strip() else None
         if decision is not None and decision.risk is not None:
             return decision.risk

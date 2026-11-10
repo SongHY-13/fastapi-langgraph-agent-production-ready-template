@@ -1,0 +1,109 @@
+# 客户模型接入与 RAGFlow 部署登记
+
+核对日期为 2026-11-09。客户已准备 Conda、uv、PostgreSQL，并完成 fixture 联调。接下来复用该环境，填写真实模型与检索配置，完成客户端点验收。本文中的私网地址、模型别名和目录路径需要与现场部署逐项对应。
+
+## 配置文件与三类模型
+
+| 文件 | 读取方与用途 |
+| --- | --- |
+| `config/consultation/customer.env.example` | 咨询应用的部署变量样例，复制为同目录 `customer.env` 后填写真实值 |
+| `config/consultation/ragflow-models.example.json` | 运维登记工作单，记录 RAGFlow 模型提供方、模型 ID 和端点 |
+| `config/consultation/risk-policy.draft.json` | 待审核的风险话术和资源配置，审核要求见 [风险方案](09-risk-policy-proposal.md) |
+
+`customer.env` 与填写后的 `ragflow-models.json` 已加入 Git 忽略规则。工作单采用本项目的说明字段，咨询应用不读取它。运维人员需要在锁定版本的 RAGFlow 界面或官方 API 中落实配置，该 JSON 的 RAGFlow 导入格式尚未验证。
+
+| 用途 | 客户提供的模型 ID | API 根地址示例 | 实际调用方 |
+| --- | --- | --- | --- |
+| 聊天与结构化评估 | `qwen3.8` | `http://127.0.0.1:1025/v1` | 咨询应用 |
+| 文本向量 | `Qwen3-Embedding-0.6B` | `http://127.0.0.1:8001/v1` | RAGFlow 的数据集入库与检索 |
+| 检索重排 | `Qwen3-Reranker-0.6B` | `http://127.0.0.1:8000/v1` | RAGFlow 选定的检索配置 |
+
+模型名称是客户提供的服务别名。现场需通过服务公布的模型列表和最小请求确认实际 ID。本样例的咨询端口设为 `8002`，避开 reranker 已使用的 `8000`。embedding 与 reranker 的 URL、key、维度和模型选择由 RAGFlow 管理。
+
+## 监听地址与跨节点访问
+
+`127.0.0.1` 始终指向发起请求的进程所在网络环境。咨询应用和模型都以同机原生进程运行时，可以使用上表地址。模型在其他节点时，改为咨询进程能够访问的内网 IP 或域名。RAGFlow 在桥接容器内时，工作单中的回环地址指向该容器自身，应改为模型服务可达地址。Linux host 网络使容器共享宿主网络，具体端口和服务监听范围仍要对应。[Docker host 网络](https://docs.docker.com/engine/network/drivers/host/)
+
+跨节点的平台调用同时需要配置应用监听地址和平台可信网段。以下地址均为说明示例。
+
+```dotenv
+CONSULTATION_HOST=10.20.30.10
+CONSULTATION_PORT=8002
+CONSULTATION_TRUSTED_PLATFORM_CIDRS='["10.20.30.20/32"]'
+CONSULTATION_MODEL_BASE_URL=http://10.20.30.11:1025/v1
+```
+
+应用按真实 TCP 对端匹配 CIDR，`X-Forwarded-For` 等代理头不参与信任判断。反向代理接入时，CIDR 对应实际代理出口，代理应完成平台身份校验和访问限制。`CONSULTATION_CALLER_ID` 与 `CONSULTATION_TENANT_ID` 仍限制平台主体，网络设置不替代这两项。
+
+各模型端点的 API key 分别配置。带密钥的远程提供方使用 HTTPS。客户确认可信内网 HTTP 的传输边界后，可显式设置 `CONSULTATION_ALLOW_INSECURE_PROVIDER_HTTP=true`，此开关同时适用于咨询应用调用的模型与 RAGFlow。默认 `false` 仍允许回环 HTTP。该变量只影响本应用的 URL 检查，RAGFlow 自身的模型连接配置需要单独验证。
+
+商业 OpenAI 兼容服务可通过替换 `CONSULTATION_MODEL_BASE_URL`、`CONSULTATION_MODEL_ID`、`CONSULTATION_MODEL_API_KEY` 接入。样例中的 `https://models.example.com/v1` 是占位地址。URL 与 key 必须属于同一服务，适配器会追加 `/chat/completions`。
+
+## 复用现有环境启动
+
+从仓库根目录复制样例，替换全部 `REPLACE_WITH_` 占位项。`CONSULTATION_CATALOG_PATH` 指向客户审核发布的 `ApprovedDocument` 数组，其中的数据集 ID、文档 ID、发布版本和有效期须与实际资料一致。风险策略文件完成审核后填写审核记录，状态设为 `approved`，并将 `CONSULTATION_RISK_POLICY_PATH` 指向审核后的文件。
+
+```bash
+cp -n config/consultation/customer.env.example config/consultation/customer.env
+# 激活客户已完成 fixture 验证的 Conda/项目环境后执行
+uv run --active --no-sync --env-file config/consultation/customer.env python -m alembic current
+uv run --active --no-sync --env-file config/consultation/customer.env python -m app.consultation_main
+```
+
+`--active` 优先使用已激活环境，`--no-sync` 复用其中的依赖。环境中已导出的同名变量优先于 env 文件，现场切换 fixture/configured 时应核对它们。数据库如尚未达到本仓库迁移版本，按已有迁移流程处理。客户服务器的数据库凭据、模型 key 和资料目录通过受控渠道填写。
+
+模型样例使用 `CONSULTATION_MODEL_MAX_TOKENS=4096`，代码默认值为 `768`。`CONSULTATION_MODEL_TEMPERATURE` 和 `CONSULTATION_MODEL_TOP_P` 未配置时省略发送，可按端点支持范围启用。输出 token 字段默认为 `max_tokens`，需要时可选 `max_completion_tokens`。JSON 模式和视觉默认关闭，需通过真实能力验收后开启。`CONSULTATION_MODEL_DISABLE_THINKING` 发送 DeepSeek 形式的参数，Qwen 服务的思考控制须按该端点实际协议确认。
+
+延迟预算采用 `CONSULTATION_MODEL_TIMEOUT_SECONDS=30`、`CONSULTATION_SAFETY_TIMEOUT_SECONDS=65`、`CONSULTATION_RAGFLOW_TIMEOUT_SECONDS=10`、`CONSULTATION_WORKER_LEASE_SECONDS=180`。启动检查要求安全评估预算至少覆盖两次模型调用，worker 租约严格大于 `安全评估预算 + 3 × 单次模型超时 + 检索超时 + 6 秒`。现场实测耗时后一起调整这些预算，重排耗时包含在检索预算内。生成调用在服务端执行，SSE 按现有协议交付事件。
+
+样例关闭 Langfuse 以便先填写连接信息。客户确认追踪数据边界并配置其自己的 `LANGFUSE_HOST`、公钥和密钥后，开启 `LANGFUSE_TRACING_ENABLED=true`，验收输入评估、范围判断、起草和输出审核的模型追踪。
+
+## 在 RAGFlow 中落实模型配置
+
+固定版本 v1.0.0 的操作入口为 **User settings → Model providers**。创建 provider instance，填写实例名、Base URL 和该服务的可选 API key，再添加对应类型的自定义模型并逐个 Verify。模型 ID 与服务公布值一致，Base URL 是否包含 `/v1` 由该 provider 协议决定。[v1.0.0 模型提供方指南](https://github.com/infiniflow/ragflow/blob/v1.0.0/docs/guides/models/llm_api_key_setup.md)
+
+如果客户服务实现了 vLLM 兼容接口，可以分别建立 embedding 与 rerank 的 VLLM 实例。其固定版本驱动向 embedding 服务发送 `model`、`input`，从 `data[].embedding` 读取向量。重排请求发送 `model`、`query`、字符串数组 `documents` 和 `top_n`，从 `results[].index`、`relevance_score` 读取结果。无鉴权实例允许空 key，有 key 时发送 Bearer 头。[v1.0.0 VLLM 驱动](https://github.com/infiniflow/ragflow/blob/v1.0.0/internal/entity/models/vllm.go)
+
+工作单据此记录预期路径 `/v1/embeddings` 与 `/v1/rerank`。客户实际后端如果只提供 `/score`、不同重排字段或不同向量结构，需先确定匹配的 provider 或网关协议。仅有 `/v1` 地址不足以证明这两个接口兼容。embedding 的实际输出维度、批处理限制和最大输入长度要从现场服务验证，再选择数据集模型并完成入库。
+
+检索适配器调用 `POST /api/v1/retrieval`，传入受控 `dataset_ids`、审核通过的 `document_ids`、分页与 `include_knowledge_compilation=false`。v1.0.0 保留这些字段，返回的 `code`、`data.chunks[].dataset_id`、`document_id` 和 `content` 与当前解析结构一致。这项结论来自接口契约及固定源码核对，真实客户服务仍需用发布目录做正反向检索验收。[v1.0.0 HTTP API](https://github.com/infiniflow/ragflow/blob/v1.0.0/docs/references/http_api_reference.md) · [检索路由](https://github.com/infiniflow/ragflow/blob/v1.0.0/internal/router/router.go)
+
+在 RAGFlow 登记重排模型后，把其注册 ID 填入 `CONSULTATION_RAGFLOW_RERANK_ID`，适配器将其作为 `rerank_id` 发送。v1.0.0 的该检索路径在缺少重排选择时不会创建 rerank model，单独在界面登记或设置默认 reranker 不足以启用本请求的重排。上线前通过提供方调用记录验证 Qwen 重排实际执行。重排服务地址和密钥由 RAGFlow 的 provider instance 管理。[v1.0.0 检索实现](https://github.com/infiniflow/ragflow/blob/v1.0.0/internal/service/dataset/search.go)
+
+## 最后核对 Linux ARM64 部署
+
+截至本次核对，官方最新正式版本是 **v1.0.0，2026-11-06 发布**。发布说明确认 Go 重写、ARM64 镜像、NATS 队列和 Kvrocks，DeepDoc 当前使用 CPU。旧版 v0.27.3 的部署记录需要按版本阅读，不能覆盖本次固定版本的结论。[v1.0.0 发布说明](https://github.com/infiniflow/ragflow/releases/tag/v1.0.0)
+
+官方 Docker Hub 的 `infiniflow/ragflow:v1.0.0` 标签同时列出 `linux/amd64` 和 `linux/arm64`。2026-11-09 页面中 ARM64 条目的 digest 为 `sha256:57cd1e6e12f135e21e40a5916fcb3929ceb238699b39260d59a2495a745a1d3a`，这是该架构镜像条目的 digest。交付前仍应从客户使用的 registry 读取 manifest，保存多架构索引及所选 ARM64 digest，避免标签后续变化。[发布方镜像标签](https://hub.docker.com/r/infiniflow/ragflow/tags)
+
+官方构建指南也支持在 Linux ARM64 主机原生构建，依赖 ARM64 runner 和原生库。官方已提供预构建镜像，源码构建用于需要定制的场景。社区重打包镜像的维护者、提交版本、依赖和签名需单独登记。客户目前尚未提供具体 CPU、OS 和模型服务版本。如果使用昇腾等推理加速硬件，还需确认型号、驱动和相应运行时。ARM64 镜像和推理硬件运行效果分别验收。[v1.0.0 构建指南](https://github.com/infiniflow/ragflow/blob/v1.0.0/docs/develop/build_docker_image.mdx)
+
+固定版默认选择 `DOC_ENGINE=elasticsearch`、`DEVICE=cpu`，元数据默认 MySQL，另含对象存储、Kvrocks 和 NATS。`DB_TYPE` 也列出 PostgreSQL 等后端选项，复用客户实例时需按 RAGFlow 对应后端配置独立数据库和权限。本咨询服务的业务库与 RAGFlow 的资料索引分别验收。[v1.0.0 部署变量](https://github.com/infiniflow/ragflow/blob/v1.0.0/docker/.env)
+
+| 组件或路线 | 本次核对与剩余验证 |
+| --- | --- |
+| 官方 RAGFlow `v1.0.0` | 主镜像已列出 ARM64；目标服务器启动、解析与检索仍需现场验证 |
+| Elasticsearch `8.11.3` | 发布方 registry 列出 amd64、arm64；Compose 使用的具体 registry 和 digest 仍需对应 |
+| Infinity profile | 固定 Compose 使用 `infiniflow/infinity:v0.7.5-x64-v3`，该配置面向 x64；ARM 路线需另选并验证引擎 |
+| 默认其它依赖 | `mysql:8.0.40`、`pgsty/silo:RELEASE.2026-08-06T00-00-00Z`、`apache/kvrocks:2.16.0`、`nats:2.14.2` 均需核对实际镜像 manifest 与启动状态 |
+| 外部 Qwen 模型 | 从 RAGFlow 和咨询进程各自的网络环境验证服务协议、模型 ID、超时与吞吐，推理硬件由现有模型服务负责 |
+
+组件和标签来自固定版 Compose，Elasticsearch 架构来自其发布方 registry。[v1.0.0 基础 Compose](https://github.com/infiniflow/ragflow/blob/v1.0.0/docker/docker-compose-base.yml) · [Elasticsearch 8.11.3 架构](https://www.docker.elastic.co/r/elasticsearch/elasticsearch:8.11.3)
+
+部署人员可先执行以下只读检查，记录所选镜像的架构和 digest。
+
+```bash
+uname -m
+docker version
+docker compose version
+docker buildx imagetools inspect infiniflow/ragflow:v1.0.0
+docker buildx imagetools inspect elasticsearch:8.11.3
+docker buildx imagetools inspect mysql:8.0.40
+docker buildx imagetools inspect pgsty/silo:RELEASE.2026-08-06T00-00-00Z
+docker buildx imagetools inspect apache/kvrocks:2.16.0
+docker buildx imagetools inspect nats:2.14.2
+```
+
+`imagetools inspect` 读取 registry manifest。部署 RAGFlow 时使用相同发布版本的 Compose 和配置模板，模型已在外部提供时按现场选择所需 profile。实际验收记录应覆盖文档解析、embedding 入库、允许文档命中、未发布文档排除、重排调用，以及最终引用与发布目录一致。[Docker manifest 检查](https://docs.docker.com/reference/cli/docker/buildx/imagetools/inspect/)
+
+本文的镜像与 ARM64 结论来自官方发布页、源码和 registry 页面核对。客户 ARM64 主机和真实 Qwen/RAGFlow 端点的运行结果由现场验证补齐。

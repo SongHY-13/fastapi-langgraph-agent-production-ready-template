@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 import json
 
 import httpx
+import pytest
 from pydantic import AnyUrl
 
 from app.core.langgraph.consultation_graph import Evidence
@@ -54,6 +55,24 @@ def test_empty_scope_short_circuits_remote_and_catalog() -> None:
         assert result.status == "no_evidence"
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("rerank_id", [None, "registered-qwen-reranker"])
+def test_retrieval_selects_only_explicitly_configured_reranker(rerank_id: str | None) -> None:
+    """Selecting a reranker forwards its RAGFlow registration ID without changing scope."""
+
+    async def catalog() -> list[ApprovedDocument]:
+        return [_doc("good", region=None)]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        assert payload["document_ids"] == ["doc-good"]
+        assert payload.get("rerank_id") == rerank_id
+        assert ("rerank_id" in payload) == (rerank_id is not None)
+        return httpx.Response(200, json={"code": 0, "data": {"chunks": []}})
+
+    adapter = RAGFlow(httpx.MockTransport(handler), catalog, "https://rag", "key", "v1", rerank_id=rerank_id)
+    assert asyncio.run(adapter.retrieve("question", RetrievalScope(("dataset",)))).status == "no_evidence"
 
 
 def test_retrieval_sends_only_applicable_catalog_ids_and_uses_catalog_metadata() -> None:

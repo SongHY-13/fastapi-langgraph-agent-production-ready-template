@@ -1,17 +1,18 @@
-"""Build the same-host consultation runtime from explicit deployment settings."""
+"""Build a consultation runtime from explicit network and provider settings."""
 
 import asyncio
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from importlib import import_module
 from pathlib import Path
 from typing import Annotated, Literal, cast
 
 import httpx
+from langfuse import Langfuse
 from psycopg import AsyncConnection, Error
 from psycopg.conninfo import make_conninfo
-from pydantic import Field, SecretStr, StringConstraints, TypeAdapter, ValidationError
+from pydantic import Field, SecretStr, StringConstraints, TypeAdapter, ValidationError, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.core.config import Environment, settings
@@ -20,11 +21,12 @@ from app.schemas.consultation import AnswerAction
 from app.services.consultation.attachments import ImageResolver
 from app.services.consultation.identity import authenticate_platform
 from app.services.consultation.integration_fixture import build_integration_fixture
+from app.services.consultation.network import LOOPBACK_NETWORKS, PlatformNetwork
 from app.services.consultation.openai_compatible import OpenAICompatibleModel
 from app.services.consultation.repository import ConsultationRepository
 from app.services.consultation.retrieval import ApprovedDocument, RAGFlow, RetrievalScope
 from app.services.consultation.runtime import ConsultationComponents, compose_consultation
-from app.services.consultation.safety import SafetyClassifier, SafetyGate
+from app.services.consultation.safety import ContextualSafetyClassifier, SafetyClassifier, SafetyGate
 
 
 type Nonblank = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
@@ -36,7 +38,9 @@ class ConsultationDeploymentSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="CONSULTATION_", hide_input_in_errors=True)
 
     mode: Literal["disabled", "fixture", "configured"] = "disabled"
+    host: Nonblank = "127.0.0.1"
     port: int = Field(default=8000, ge=1, le=65535)
+    trusted_platform_cidrs: tuple[PlatformNetwork, ...] = Field(default=LOOPBACK_NETWORKS, min_length=1)
 
 
 class ConfiguredProviders(BaseSettings):
@@ -53,15 +57,35 @@ class ConfiguredProviders(BaseSettings):
     model_vision: bool = False
     model_json_mode: bool = False
     model_disable_thinking: bool = False
-    model_timeout_seconds: float = Field(default=8, gt=0, le=12)
+    model_timeout_seconds: float = Field(default=30, gt=0, le=300)
+    model_max_tokens: int = Field(default=768, ge=1, le=32768)
+    model_temperature: float | None = Field(default=None, ge=0, le=2)
+    model_top_p: float | None = Field(default=None, ge=0, le=1)
     model_token_limit_field: Literal["max_tokens", "max_completion_tokens"] = "max_tokens"
     ragflow_base_url: Nonblank
     ragflow_api_key: SecretStr
     ragflow_dataset_ids: tuple[Nonblank, ...] = Field(min_length=1)
+    ragflow_rerank_id: Nonblank | None = None
+    ragflow_timeout_seconds: float = Field(default=10, gt=0, le=300)
     catalog_path: Path
     published_version: Nonblank
     region: Nonblank | None = None
     allowed_actions: tuple[AnswerAction, ...] = ()
+    allow_insecure_provider_http: bool = False
+    safety_timeout_seconds: float = Field(default=65, gt=0, le=610)
+    worker_lease_seconds: int = Field(default=180, ge=2, le=3600)
+
+    @model_validator(mode="after")
+    def require_provider_budget(self) -> "ConfiguredProviders":
+        """Reserve time for text/image classification, scope, draft and review."""
+        if self.safety_timeout_seconds < 2 * self.model_timeout_seconds:
+            raise ValueError("safety timeout must cover two model calls for image input")
+        if (
+            self.worker_lease_seconds
+            <= self.safety_timeout_seconds + 3 * self.model_timeout_seconds + self.ragflow_timeout_seconds + 6
+        ):
+            raise ValueError("worker lease must cover safety, scope, draft, review and retrieval budgets")
+        return self
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,13 +95,14 @@ class DeploymentPolicy:
     classify: SafetyClassifier
     in_scope: InScope
     images: ImageResolver | None = None
+    classify_with_context: ContextualSafetyClassifier | None = None
 
 
 type PolicyBuilder = Callable[[OpenAICompatibleModel, httpx.AsyncBaseTransport], DeploymentPolicy]
 _CATALOG = TypeAdapter(tuple[ApprovedDocument, ...])
 
 
-def _provider_url(value: str, *, has_key: bool) -> str:
+def _provider_url(value: str, *, has_key: bool, allow_insecure_http: bool = False) -> str:
     try:
         url = httpx.URL(value)
     except httpx.InvalidURL:
@@ -88,7 +113,12 @@ def _provider_url(value: str, *, has_key: bool) -> str:
         or url.userinfo
         or "?" in value
         or "#" in value
-        or (has_key and url.scheme == "http" and url.host not in {"127.0.0.1", "::1", "localhost"})
+        or (
+            has_key
+            and url.scheme == "http"
+            and not allow_insecure_http
+            and url.host not in {"127.0.0.1", "::1", "localhost"}
+        )
     ):
         raise ValueError("invalid or insecure consultation provider URL")
     return str(url).rstrip("/")
@@ -152,20 +182,40 @@ async def consultation_deployment(
         return documents
 
     await load_catalog()
-    async with httpx.AsyncHTTPTransport(trust_env=False) as transport:
+    trace_client = None
+    if settings.LANGFUSE_TRACING_ENABLED:
+        if not settings.LANGFUSE_PUBLIC_KEY or not settings.LANGFUSE_SECRET_KEY:
+            raise RuntimeError("enabled consultation tracing requires Langfuse credentials")
+        trace_client = Langfuse(
+            public_key=settings.LANGFUSE_PUBLIC_KEY,
+            secret_key=settings.LANGFUSE_SECRET_KEY,
+            host=settings.LANGFUSE_HOST,
+            environment=settings.ENVIRONMENT.value,
+        )
+    async with AsyncExitStack() as resources, httpx.AsyncHTTPTransport(trust_env=False) as transport:
+        if trace_client is not None:
+            resources.push_async_callback(asyncio.to_thread, trace_client.flush)
         model_key = providers.model_api_key.get_secret_value() if providers.model_api_key else None
         ragflow_key = providers.ragflow_api_key.get_secret_value()
         if not ragflow_key.strip():
             raise ValueError("consultation RAGFlow key must be nonblank")
         model = OpenAICompatibleModel(
             transport,
-            _provider_url(providers.model_base_url, has_key=bool(model_key)),
+            _provider_url(
+                providers.model_base_url,
+                has_key=bool(model_key),
+                allow_insecure_http=providers.allow_insecure_provider_http,
+            ),
             providers.model_id,
             api_key=model_key,
             vision_approved=providers.model_vision,
             json_mode=providers.model_json_mode,
             deepseek_disable_thinking=providers.model_disable_thinking,
             timeout_seconds=providers.model_timeout_seconds,
+            max_output_tokens=providers.model_max_tokens,
+            temperature=providers.model_temperature,
+            top_p=providers.model_top_p,
+            trace_client=trace_client,
             token_limit_field=providers.model_token_limit_field,
             allowed_actions=providers.allowed_actions,
         )
@@ -178,18 +228,29 @@ async def consultation_deployment(
         ragflow = RAGFlow(
             transport,
             load_catalog,
-            base_url=_provider_url(providers.ragflow_base_url, has_key=True),
+            base_url=_provider_url(
+                providers.ragflow_base_url,
+                has_key=True,
+                allow_insecure_http=providers.allow_insecure_provider_http,
+            ),
             api_key=ragflow_key,
             published_version=providers.published_version,
+            rerank_id=providers.ragflow_rerank_id,
+            timeout=providers.ragflow_timeout_seconds,
         )
         components = compose_consultation(
             repository=repository,
             authenticate=authenticate_platform,
-            safety=SafetyGate(policy.classify, timeout_seconds=15),
+            safety=SafetyGate(
+                policy.classify,
+                timeout_seconds=providers.safety_timeout_seconds,
+                contextual_classifier=policy.classify_with_context,
+            ),
             ragflow=ragflow,
             retrieval_scope=RetrievalScope(providers.ragflow_dataset_ids, providers.region),
             model=model,
             in_scope=policy.in_scope,
             image_resolver=policy.images,
+            lease_seconds=providers.worker_lease_seconds,
         )
         yield components, (providers.caller_id, providers.tenant_id)

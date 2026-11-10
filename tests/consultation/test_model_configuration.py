@@ -1,0 +1,217 @@
+"""Exercise configured model requests and fail-closed structured decisions."""
+
+import asyncio
+import json
+from typing import Any
+
+import httpx
+import pytest
+from langfuse import Langfuse
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+from app.core.langgraph.consultation_graph import ScopedInput
+from app.services.consultation.openai_compatible import OpenAICompatibleModel
+from app.services.consultation.provider_http import ProviderUnavailable
+from app.services.consultation.safety import ValidatedImage
+
+
+def _response(result: object) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(result)}}],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 4},
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "key"),
+    [
+        ("http://localhost:1025/v1", None),
+        ("http://model-node:1025/v1/chat/completions", None),
+        ("https://subscription.example.test/v1/chat/completions", "synthetic-key"),
+    ],
+)
+def test_model_configures_output_limit_and_explicit_sampling(endpoint: str, key: str | None) -> None:
+    """Forward explicit generation settings to local, separate-node, and remote providers."""
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        expected_url = endpoint if endpoint.endswith("/chat/completions") else endpoint + "/chat/completions"
+        assert str(request.url) == expected_url
+        assert request.headers.get("authorization") == (f"Bearer {key}" if key else None)
+        payload = json.loads(request.content)
+        assert payload["model"] == "qwen3.8"
+        assert payload["max_completion_tokens"] == 4096
+        assert payload["temperature"] == 0.2
+        assert payload["top_p"] == 0.9
+        assert "do_sample" not in payload
+        assert "response_format" not in payload
+        return _response({"kind": "normal", "risk_level": "none", "signals": []})
+
+    model = OpenAICompatibleModel(
+        httpx.MockTransport(respond),
+        endpoint,
+        "qwen3.8",
+        api_key=key,
+        token_limit_field="max_completion_tokens",
+        max_output_tokens=4096,
+        temperature=0.2,
+        top_p=0.9,
+    )
+    assert asyncio.run(model.assess_safety("一般咨询", ())) == {
+        "kind": "normal",
+        "risk_level": "none",
+        "signals": [],
+    }
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"max_output_tokens": 0},
+        {"max_output_tokens": True},
+        {"max_output_tokens": 1.5},
+        {"temperature": -0.1},
+        {"temperature": float("nan")},
+        {"temperature": 2.1},
+        {"top_p": -0.1},
+        {"top_p": 1.1},
+        {"top_p": float("inf")},
+    ],
+)
+def test_model_rejects_invalid_generation_settings(options: dict[str, Any]) -> None:
+    """Reject invalid configuration before sending a provider request."""
+    with pytest.raises(ValueError):
+        OpenAICompatibleModel(httpx.MockTransport(lambda request: _response({})), "http://model/v1", "qwen", **options)
+
+
+def test_safety_assessment_returns_structured_signals_and_chinese_instruction() -> None:
+    """Use the safety instruction and inline images while retaining fixed JSON keys."""
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        instruction = payload["messages"][0]["content"]
+        assert "风险" in instruction and "high_risk" in instruction and "risk_level" in instruction
+        content = payload["messages"][1]["content"]
+        assert json.loads(content[0]["text"]) == {
+            "text": "我现在想伤害自己",
+            "recent_user_messages": ["最近情绪很低落"],
+        }
+        assert content[1]["image_url"]["url"] == "data:image/png;base64,YWJj"
+        assert "temperature" not in payload and "top_p" not in payload and "do_sample" not in payload
+        return _response({"kind": "high_risk", "risk_level": "urgent", "signals": ["self_harm_intent"]})
+
+    model = OpenAICompatibleModel(httpx.MockTransport(respond), "http://model/v1", "qwen", vision_approved=True)
+    assert asyncio.run(
+        model.assess_safety(
+            "我现在想伤害自己",
+            (ValidatedImage("image/png", b"abc"),),
+            history=("最近情绪很低落",),
+        )
+    ) == {
+        "kind": "high_risk",
+        "risk_level": "urgent",
+        "signals": ["self_harm_intent"],
+    }
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        {"kind": "normal"},
+        {"kind": "normal", "risk_level": "none", "signals": "none"},
+        {"kind": "normal", "risk_level": "none", "signals": [True]},
+        {"kind": "invented", "risk_level": "none", "signals": []},
+        {"kind": "high_risk", "risk_level": "concern", "signals": ["self_harm_intent"]},
+        {"kind": "high_risk", "risk_level": "emergency", "signals": []},
+        {"kind": "normal", "risk_level": "urgent", "signals": ["self_harm_intent"]},
+        {"kind": "normal", "risk_level": "none", "signals": [], "message": "unapproved notice"},
+    ],
+)
+def test_safety_assessment_rejects_ambiguous_or_unapproved_fields(result: dict[str, object]) -> None:
+    """Keep malformed model output out of the reviewed policy mapping."""
+    model = OpenAICompatibleModel(httpx.MockTransport(lambda request: _response(result)), "http://model/v1", "qwen")
+    with pytest.raises(ProviderUnavailable):
+        asyncio.run(model.assess_safety("咨询", ()))
+
+
+@pytest.mark.parametrize("in_scope", [True, False])
+def test_scope_uses_independent_chinese_instruction_and_context(in_scope: bool) -> None:
+    """Distinguish a real scope decision from a safety decision using the current context."""
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        instruction = payload["messages"][0]["content"]
+        assert "服务范围" in instruction and "in_scope" in instruction
+        assert json.loads(payload["messages"][1]["content"]) == {
+            "question": "这个怎么办？",
+            "history": [["办理流程", "现有答复"]],
+        }
+        return _response({"in_scope": in_scope})
+
+    model = OpenAICompatibleModel(httpx.MockTransport(respond), "http://model/v1", "qwen")
+    assert asyncio.run(model.is_in_scope(ScopedInput("这个怎么办？", (), (("办理流程", "现有答复"),)))) is in_scope
+
+
+@pytest.mark.parametrize("result", [{}, {"in_scope": "false"}, {"in_scope": 0}, {"in_scope": True, "extra": 1}])
+def test_scope_malformed_decision_raises_provider_failure(result: dict[str, object]) -> None:
+    """A provider failure must not count as an out-of-scope user turn."""
+    model = OpenAICompatibleModel(httpx.MockTransport(lambda request: _response(result)), "http://model/v1", "qwen")
+    with pytest.raises(ProviderUnavailable):
+        asyncio.run(model.is_in_scope(ScopedInput("咨询", ())))
+
+
+def test_scope_transport_failure_raises_provider_failure() -> None:
+    """Propagate a failed scope check as unavailable."""
+    model = OpenAICompatibleModel(httpx.MockTransport(lambda request: httpx.Response(503)), "http://model/v1", "qwen")
+    with pytest.raises(ProviderUnavailable):
+        asyncio.run(model.is_in_scope(ScopedInput("咨询", ())))
+
+
+@pytest.mark.parametrize("status", [200, 503])
+def test_direct_model_trace_contains_metadata_without_consultation_content(
+    monkeypatch: pytest.MonkeyPatch,
+    status: int,
+) -> None:
+    """Export real generation spans without raw prompts, credentials, images, or model output."""
+    monkeypatch.delenv("LANGFUSE_PUBLIC_KEY", raising=False)
+    monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
+    exporter = InMemorySpanExporter()
+    traces = TracerProvider()
+    traces.add_span_processor(SimpleSpanProcessor(exporter))
+    client = Langfuse(tracing_enabled=False)
+    monkeypatch.setattr(client, "_otel_tracer", traces.get_tracer("consultation-test"))
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        return _response({"in_scope": True}) if status == 200 else httpx.Response(status)
+
+    model = OpenAICompatibleModel(
+        httpx.MockTransport(respond),
+        "https://model.example.test/v1",
+        "qwen3.8",
+        api_key="secret-marker",
+        vision_approved=True,
+        trace_client=client,
+    )
+    scoped = ScopedInput("private-input-marker", (ValidatedImage("image/png", b"private-image-marker"),))
+    try:
+        if status == 503:
+            with pytest.raises(ProviderUnavailable):
+                asyncio.run(model.is_in_scope(scoped))
+        else:
+            assert asyncio.run(model.is_in_scope(scoped))
+        spans = exporter.get_finished_spans()
+        assert len(spans) == 1
+        attributes = dict(spans[0].attributes or {})
+        assert attributes["langfuse.observation.type"] == "generation"
+        assert attributes["langfuse.observation.model.name"] == "qwen3.8"
+        assert "langfuse.observation.input" not in attributes
+        assert "langfuse.observation.output" not in attributes
+        rendered = str(attributes) + str(spans[0].events)
+        assert "private-input-marker" not in rendered and "private-image-marker" not in rendered
+        assert "secret-marker" not in rendered and "image_url" not in rendered and "in_scope" not in rendered
+    finally:
+        traces.shutdown()

@@ -16,6 +16,7 @@ from app.services.consultation import deployment
 from app.services.consultation.deployment import (
     ConsultationDeploymentSettings,
     DeploymentPolicy,
+    _provider_url,
     consultation_deployment,
 )
 from app.services.consultation.identity import PlatformPrincipal
@@ -44,6 +45,30 @@ def test_disabled_app_omits_consultation_routes(monkeypatch: pytest.MonkeyPatch)
     assert disabled.openapi()["paths"] == {}
     enabled = create_app(ConsultationDeploymentSettings(mode="fixture"))
     assert f"{settings.API_V1_STR}/consultations/generations/{{generation_id}}/events" in enabled.openapi()["paths"]
+
+
+def test_network_configuration_accepts_separate_platform_nodes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Listening and trusted peer networks can be configured independently of providers."""
+    monkeypatch.setenv("CONSULTATION_HOST", "0.0.0.0")
+    monkeypatch.setenv("CONSULTATION_TRUSTED_PLATFORM_CIDRS", '["10.20.30.40/32", "2001:db8::/64"]')
+    configured = ConsultationDeploymentSettings()
+    assert configured.host == "0.0.0.0"
+    assert [str(network) for network in configured.trusted_platform_cidrs] == ["10.20.30.40/32", "2001:db8::/64"]
+    monkeypatch.setenv("CONSULTATION_TRUSTED_PLATFORM_CIDRS", '["invalid-network"]')
+    with pytest.raises(ValidationError):
+        ConsultationDeploymentSettings()
+
+
+def test_remote_provider_addresses_keep_their_own_transport_boundary() -> None:
+    """Remote HTTP with credentials requires explicit deployment opt-in."""
+    assert _provider_url("https://paid-model.example/v1", has_key=True) == "https://paid-model.example/v1"
+    assert _provider_url("http://model-node:1025/v1", has_key=False) == "http://model-node:1025/v1"
+    with pytest.raises(ValueError):
+        _provider_url("http://model-node:1025/v1", has_key=True)
+    assert (
+        _provider_url("http://model-node:1025/v1", has_key=True, allow_insecure_http=True)
+        == "http://model-node:1025/v1"
+    )
 
 
 def test_configured_mode_requires_reviewed_policy_module(monkeypatch: pytest.MonkeyPatch) -> None:

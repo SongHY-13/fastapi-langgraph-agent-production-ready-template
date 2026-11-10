@@ -218,7 +218,9 @@ class ConsultationWorkflow:
         images = ()
         text_decision = None
         if lease.attachments and lease.text.strip():
-            text_decision = await self.safety.classify_input(ConsultationTurn(lease.generation_id, lease.text))
+            text_decision = await self.safety.classify_input(
+                ConsultationTurn(lease.generation_id, lease.text, history=lease.safety_history)
+            )
         if lease.attachments and (text_decision is None or text_decision.kind != "high_risk"):
             if self._resolve_images is None:
                 raise RepositoryError("ATTACHMENT_UNAVAILABLE")
@@ -229,7 +231,7 @@ class ConsultationWorkflow:
             ):
                 raise RepositoryError("ATTACHMENT_UNAVAILABLE")
         run = await self._run(
-            ConsultationTurn(lease.generation_id, lease.text, images=images),
+            ConsultationTurn(lease.generation_id, lease.text, images=images, history=lease.safety_history),
             text_decision,
             history=lease.history,
             thread_id=lease.session_id,

@@ -1,4 +1,4 @@
-"""Run the consultation API on loopback for a platform on the same host."""
+"""Run the consultation API for platform peers on configured networks."""
 
 import asyncio
 import sys
@@ -30,6 +30,7 @@ def create_app(deployment: ConsultationDeploymentSettings) -> FastAPI:
                 return components
 
             application.state.consultation_local_scope = local_scope
+            application.state.consultation_trusted_platform_cidrs = deployment.trusted_platform_cidrs
             try:
                 await start_consultation(application, factory)
                 logger.info("consultation_runtime_started", mode=deployment.mode)
@@ -46,12 +47,12 @@ def create_app(deployment: ConsultationDeploymentSettings) -> FastAPI:
 
 
 def main() -> None:
-    """Use the raw loopback peer and an event loop supported by psycopg."""
+    """Use the actual TCP peer and an event loop supported by psycopg."""
     deployment = ConsultationDeploymentSettings()
     server = uvicorn.Server(
         uvicorn.Config(
             create_app(deployment),
-            host="127.0.0.1",
+            host=deployment.host,
             port=deployment.port,
             proxy_headers=False,
             access_log=False,

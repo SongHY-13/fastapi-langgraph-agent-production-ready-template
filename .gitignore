@@ -18,6 +18,10 @@ wheels/
 .env.*
 !.env.example
 
+# Customer deployment values and model endpoint inventory
+/config/consultation/customer.env
+/config/consultation/ragflow-models.json
+
 # Workspace-local development tools and generated runtime files
 .local-tools/
 .pytest_cache/

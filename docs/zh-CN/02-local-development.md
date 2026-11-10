@@ -110,7 +110,7 @@ Docker Desktop 的 WSL 集成需在 Ubuntu 中启用。Windows Docker CLI 与 WS
 
 ### 启动首轮联调服务
 
-`python -m app.consultation_main` 只在 `127.0.0.1` 上监听，默认关闭咨询路由。平台后端从同一主机调用。只有平台对外提供转发接口，校验登录及会话归属后按[联调协议](08-miniprogram-mvp-api.md)重新设置用户标识头。首轮 `fixture` 模式运行真实路由、SSE、PostgreSQL 和 worker，模型、检索、安全与图片均用合成样例。
+`python -m app.consultation_main` 默认监听 `127.0.0.1`，默认关闭咨询路由。用 `CONSULTATION_HOST` 和 `CONSULTATION_TRUSTED_PLATFORM_CIDRS` 可设置内网跨节点访问。平台对外提供转发接口，校验登录及会话归属后按[联调协议](08-miniprogram-mvp-api.md)重新设置用户标识头。首轮 `fixture` 模式运行真实路由、SSE、PostgreSQL 和 worker，模型、检索、安全与图片均用合成样例。客户已完成 fixture 联调，下一步按[客户部署说明](10-model-and-ragflow-deployment.md)复用服务器已有环境配置真实端点。
 
 在 PowerShell 进入项目根目录。以下命令使用专用临时数据库容器，也可以复用已有的隔离 `*_integration` 数据库并填入对应连接配置。
 
@@ -160,12 +160,14 @@ PNG 样例 `iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+
 | `CONSULTATION_CALLER_ID`、`CONSULTATION_TENANT_ID` | 部署方固定的调用方和租户 |
 | `CONSULTATION_MODEL_BASE_URL`、`CONSULTATION_MODEL_ID`、可选 `CONSULTATION_MODEL_API_KEY` | OpenAI 兼容 API 根地址及模型 ID，适配器追加 `/chat/completions` |
 | `CONSULTATION_MODEL_VISION`、`CONSULTATION_MODEL_JSON_MODE`、`CONSULTATION_MODEL_DISABLE_THINKING` | 按模型实际能力启用，默认关闭 |
-| `CONSULTATION_MODEL_TIMEOUT_SECONDS`、`CONSULTATION_MODEL_TOKEN_LIMIT_FIELD` | 默认 `8` 秒和 `max_tokens`，超时可设为大于 0 且不超过 12 秒，字段也可用 `max_completion_tokens` |
-| `CONSULTATION_RAGFLOW_BASE_URL`、`CONSULTATION_RAGFLOW_API_KEY`、`CONSULTATION_RAGFLOW_DATASET_IDS` | RAGFlow 服务根地址、凭据和 JSON 数组形式的数据集 ID |
+| `CONSULTATION_MODEL_TIMEOUT_SECONDS`、`CONSULTATION_MODEL_TOKEN_LIMIT_FIELD` | 默认 `30` 秒和 `max_tokens`，超时可设为大于 0 且不超过 300 秒，字段也可用 `max_completion_tokens` |
+| `CONSULTATION_MODEL_MAX_TOKENS`、`CONSULTATION_MODEL_TEMPERATURE`、`CONSULTATION_MODEL_TOP_P` | 默认输出上限 `768`，采样参数按显式配置发送 |
+| `CONSULTATION_SAFETY_TIMEOUT_SECONDS`、`CONSULTATION_WORKER_LEASE_SECONDS` | 默认 `65` 秒和 `180` 秒，随模型时延一起调整 |
+| `CONSULTATION_RAGFLOW_BASE_URL`、`CONSULTATION_RAGFLOW_API_KEY`、`CONSULTATION_RAGFLOW_DATASET_IDS`、可选 `CONSULTATION_RAGFLOW_RERANK_ID` | RAGFlow 服务根地址、凭据、JSON 数组形式的数据集 ID 和已注册的重排模型 ID |
 | `CONSULTATION_CATALOG_PATH`、`CONSULTATION_PUBLISHED_VERSION`、可选 `CONSULTATION_REGION` | 审核发布目录 JSON 路径、发布版本和适用地区 |
 | `CONSULTATION_POLICY_MODULE`、可选 `CONSULTATION_ALLOWED_ACTIONS` | 受信任的 Python 模块名和 JSON 数组形式的动作字典 |
 
-策略模块实现同步 `build_policy(model, transport) -> DeploymentPolicy`，返回审核过的异步输入分类和业务范围判断，可选按用户读取原图的 `ImageResolver`。带图请求要求同时启用模型视觉和原图解析器。目录采用 `ApprovedDocument` 对象数组，记录实际 RAGFlow 数据集和文档 ID、发布版本、状态、地区和带时区的有效期。`source` 为 `AnswerSource`，发布项的 `source.effective_status` 填 `effective`。发布方以原子替换更新目录文件，检索及发送前复核会重新读取。携带密钥的上游地址使用 HTTPS 或本机回环地址。
+策略模块实现同步 `build_policy(model, transport) -> DeploymentPolicy`，返回审核过的异步输入分类和业务范围判断，可选按用户读取原图的 `ImageResolver`。内置风险策略及审核条件见[风险方案](09-risk-policy-proposal.md)。带图请求要求同时启用模型视觉和原图解析器。目录采用 `ApprovedDocument` 对象数组，记录实际 RAGFlow 数据集和文档 ID、发布版本、状态、地区和带时区的有效期。`source` 为 `AnswerSource`，发布项的 `source.effective_status` 填 `effective`。发布方以原子替换更新目录文件，检索及发送前复核会重新读取。上游地址支持本机、内网其他节点和商业 OpenAI 兼容端点。携带密钥的远程 HTTP 需要显式设置 `CONSULTATION_ALLOW_INSECURE_PROVIDER_HTTP=true`。
 
 ## 7. Linux ARM64 部署验证
 

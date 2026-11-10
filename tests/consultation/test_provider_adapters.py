@@ -49,9 +49,17 @@ def test_deepseek_uses_bounded_json_and_inline_vision(vision: bool) -> None:
         if vision:
             assert content[1] == {"type": "image_url", "image_url": {"url": "data:image/png;base64,YWJj"}}
         else:
-            assert json.loads(content) == {"text": "question"}
+            assert json.loads(content) == {"text": "question", "recent_user_messages": []}
         return httpx.Response(
-            200, json={"choices": [{"finish_reason": "stop", "message": {"content": '{"kind":"normal"}'}}]}
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": '{"kind":"normal","risk_level":"none","signals":[]}'},
+                    }
+                ]
+            },
         )
 
     provider = OpenAICompatibleModel(
@@ -80,7 +88,15 @@ def test_local_compatible_model_uses_only_baseline_request_fields(
         assert payload["model"] == "customer-model"
         assert payload.keys() == {"model", "messages", token_field} and payload[token_field] == 768
         return httpx.Response(
-            200, json={"choices": [{"finish_reason": "stop", "message": {"content": '{"kind":"normal"}'}}]}
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": '{"kind":"normal","risk_level":"none","signals":[]}'},
+                    }
+                ]
+            },
         )
 
     monkeypatch.setenv("OPENAI_API_KEY", "must-not-be-forwarded")
@@ -114,8 +130,11 @@ def test_model_draft_and_review_use_only_approved_actions(action_code: str) -> N
     followup = "需要什么材料？"
 
     def respond(request: httpx.Request) -> httpx.Response:
-        user_data = json.loads(json.loads(request.content)["messages"][1]["content"])
+        payload = json.loads(request.content)
+        instruction = payload["messages"][0]["content"]
+        user_data = json.loads(payload["messages"][1]["content"])
         if "evidence" in user_data:
+            assert "中文" in instruction and "source_ids" in instruction
             assert user_data["allowed_action_codes"] == ["booking"]
             assert user_data["history"] == [["先前的问题", "先前的回答"]]
             result = {
@@ -125,6 +144,7 @@ def test_model_draft_and_review_use_only_approved_actions(action_code: str) -> N
                 "followups": [followup],
             }
         else:
+            assert "审核" in instruction and "approved" in instruction
             assert user_data["actions"] == [action.model_dump()]
             assert user_data["followups"] == [followup]
             result = {"approved": True}

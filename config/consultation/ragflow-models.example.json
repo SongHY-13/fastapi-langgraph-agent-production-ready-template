@@ -1,0 +1,52 @@
+{
+  "purpose": "deployment_worksheet",
+  "configuration_status": "operator_review_required",
+  "ragflow_reference_version": "v1.0.0",
+  "instructions": [
+    "本文件是部署登记工作单。咨询应用不读取此文件。",
+    "运维人员须在实际锁定版本的 RAGFlow UI 或官方 API 中配置模型提供方、数据集 embedding 和检索 reranker。",
+    "这些自定义工作单字段没有经过 RAGFlow 导入格式验证，不可直接作为 RAGFlow 配置导入。",
+    "下列 127.0.0.1 相对于调用该模型的进程。RAGFlow 在桥接容器内时，它指向该容器自身。",
+    "分机部署时使用实际可达的服务地址。有密钥时优先 HTTPS，可信内网 HTTP 须经过部署边界确认。",
+    "模型 ID 必须与提供方实际公布值一致。API 路径和 reranker 请求响应须用所选 RAGFlow provider 验证。"
+  ],
+  "chat": {
+    "owner": "consultation_application",
+    "model_id": "qwen3.8",
+    "base_url_example": "http://127.0.0.1:1025/v1",
+    "app_environment": "CONSULTATION_MODEL_BASE_URL / CONSULTATION_MODEL_ID / CONSULTATION_MODEL_API_KEY",
+    "api_key_source": "endpoint_specific_secret_if_required"
+  },
+  "embedding": {
+    "owner": "ragflow_dataset_model_configuration",
+    "model_id": "Qwen3-Embedding-0.6B",
+    "base_url_example": "http://127.0.0.1:8001/v1",
+    "ragflow_provider_candidate": "VLLM_if_customer_endpoint_matches_its_API_contract",
+    "expected_request_path_for_vllm_provider": "/v1/embeddings",
+    "api_key_source": "endpoint_specific_secret_if_required",
+    "embedding_dimensions": null,
+    "verification_status": "pending_customer_endpoint_and_dataset_test"
+  },
+  "reranker": {
+    "owner": "ragflow_retrieval_configuration",
+    "model_id": "Qwen3-Reranker-0.6B",
+    "base_url_example": "http://127.0.0.1:8000/v1",
+    "ragflow_provider_candidate": "VLLM_if_customer_endpoint_matches_its_API_contract",
+    "expected_request_path_for_vllm_provider": "/v1/rerank",
+    "api_key_source": "endpoint_specific_secret_if_required",
+    "request_response_contract": "verify_endpoint_path_query_documents_scores_and_ranking_with_provider",
+    "verification_status": "pending_customer_endpoint_and_retrieval_test"
+  },
+  "dataset_configuration": {
+    "dataset_ids": ["REPLACE_WITH_DATASET_ID"],
+    "embedding_model_selection": "select_verified_embedding_provider_and_model_in_ragflow",
+    "reranker_selection": "register_the_model_then_verify_the_actual_retrieval_request_selects_its_ragflow_model_id",
+    "model_change_procedure": "verify_embedding_dimensions_and_rebuild_the_index_when_required_by_ragflow"
+  },
+  "commercial_chat_alternative": {
+    "owner": "consultation_application",
+    "base_url_example": "https://models.example.com/v1",
+    "model_id": "REPLACE_WITH_PROVIDER_MODEL_ID",
+    "api_key_source": "CONSULTATION_MODEL_API_KEY_FROM_APPROVED_SECRET_STORE"
+  }
+}

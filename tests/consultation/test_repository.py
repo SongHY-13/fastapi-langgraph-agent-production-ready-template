@@ -129,6 +129,36 @@ def test_scoped_concurrent_registration_survives_restart(isolated_dsn: _Isolated
         runner.run(exercise())
 
 
+def test_safety_history_includes_risk_turns_and_stays_in_user_scope(isolated_dsn: _IsolatedDatabase) -> None:
+    """Current safety assessment can see prior risk statements across a restart."""
+
+    async def exercise() -> None:
+        repository = ConsultationRepository(isolated_dsn.dsn)
+        alice = PlatformPrincipal("platform", "tenant", "alice")
+        bob = PlatformPrincipal("platform", "tenant", "bob")
+        notice = RiskNotice(status="human_handoff_required", message="Synthetic notice", resources=[])
+        await repository.create_or_get(
+            alice,
+            "session",
+            GenerationCreate(client_message_id="risk", input_type="text", text="prior risk statement"),
+            priority=SubmissionPriority.HIGH_RISK,
+            risk=notice,
+        )
+        restarted = ConsultationRepository(isolated_dsn.dsn)
+        assert await restarted.safety_context(alice, "session") == ("prior risk statement",)
+        assert await restarted.safety_context(bob, "session") == ()
+        await restarted.create_or_get(
+            alice, "session", GenerationCreate(client_message_id="next", input_type="text", text="brief followup")
+        )
+        lease = await restarted.claim(lease_seconds=30)
+        assert lease is not None and lease.safety_history == ("prior risk statement",)
+        assert lease.history == ()
+
+    loop_factory = asyncio.SelectorEventLoop if sys.platform == "win32" else None
+    with asyncio.Runner(loop_factory=loop_factory) as runner:
+        runner.run(exercise())
+
+
 def test_durable_delivery_and_cancel_race(isolated_dsn: _IsolatedDatabase) -> None:
     """Verify lease recovery, scoped SSE replay and one terminal event using PostgreSQL."""
 

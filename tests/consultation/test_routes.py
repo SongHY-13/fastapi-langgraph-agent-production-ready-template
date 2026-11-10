@@ -7,6 +7,7 @@ from app.api.v1.consultations import router
 from app.schemas.consultation import GenerationCreate, RiskNotice
 from app.services.consultation.generations import ConsultationRuntime
 from app.services.consultation.identity import PlatformPrincipal, authenticate_platform
+from app.services.consultation.network import IPv4Network, IPv6Network
 from app.services.consultation.repository import ConsultationRepository, RepositoryError
 
 
@@ -62,7 +63,31 @@ def test_same_host_scope_requires_direct_peer_and_one_subject() -> None:
     with TestClient(app, client=("127.0.0.1", 12345)) as local:
         assert local.post(path, json=body, headers=headers).status_code == 503
         assert local.post(path, json=body).status_code == 401
-        assert local.post(path, json=body, headers={**headers, "X-Forwarded-For": "127.0.0.1"}).status_code == 401
+        assert local.post(path, json=body, headers={**headers, "X-Forwarded-For": "192.0.2.1"}).status_code == 503
         assert local.post(path, json=body, headers=list(headers.items()) * 2).status_code == 401
     with TestClient(app, client=("192.0.2.1", 12345)) as remote:
         assert remote.post(path, json=body, headers=headers).status_code == 401
+
+
+def test_configured_platform_network_accepts_remote_peer_without_trusting_forwarded_headers() -> None:
+    """A platform on another node can supply identity only from its configured network."""
+    app = FastAPI()
+    app.include_router(router)
+
+    async def admission(principal: PlatformPrincipal, session_id: str, body: GenerationCreate) -> RiskNotice | None:
+        assert principal.subject_id == "user-remote"
+        raise RepositoryError("SERVICE_UNAVAILABLE")
+
+    app.state.consultation_runtime = ConsultationRuntime(
+        ConsultationRepository("unused"), authenticate_platform, admission
+    )
+    app.state.consultation_local_scope = ("platform", "tenant")
+    app.state.consultation_trusted_platform_cidrs = (IPv4Network("192.0.2.0/24"), IPv6Network("2001:db8::/64"))
+    body = {"client_message_id": "message", "input_type": "text", "text": "fixture"}
+    headers = {"X-Consultation-Subject": "user-remote", "X-Forwarded-For": "192.0.2.7"}
+    path = "/sessions/demo/generations"
+    for peer in ("192.0.2.7", "2001:db8::7", "::ffff:192.0.2.7"):
+        with TestClient(app, client=(peer, 12345)) as client:
+            assert client.post(path, json=body, headers=headers).status_code == 503
+    with TestClient(app, client=("198.51.100.8", 12345)) as client:
+        assert client.post(path, json=body, headers=headers).status_code == 401
