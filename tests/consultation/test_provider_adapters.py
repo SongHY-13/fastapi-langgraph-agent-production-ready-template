@@ -192,7 +192,7 @@ def test_model_draft_uses_ranked_passages_within_budget(citation: str) -> None:
         Evidence(source_b, "Second"),
         Evidence(source_a, "Third"),
         Evidence(source_a, "First"),
-        Evidence(oversized, "x" * 6001),
+        Evidence(oversized, "x" * 12001),
     )
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -238,7 +238,7 @@ def test_model_review_uses_only_retained_cited_evidence_and_resolved_query() -> 
     """Ground the output review in the same excerpts available when drafting."""
     source_a = AnswerSource.model_validate({"source_id": "a", "title": "A", "source_url": "https://example.test/a"})
     source_b = AnswerSource.model_validate({"source_id": "b", "title": "B", "source_url": "https://example.test/b"})
-    uncited_excerpt = "x" * 5990
+    uncited_excerpt = "x" * 11990
     scoped = ScopedInput(
         "要什么材料？",
         (),
@@ -315,3 +315,36 @@ def test_inline_image_rejects_oversize_decoded_bytes() -> None:
     encoded = b64encode(b"x" * (MAX_IMAGE_BYTES + 1)).decode("ascii")
     with pytest.raises(ValidationError, match="inline image exceeds"):
         ImageAttachment(file_id="image", media_type="image/png", content_base64=encoded)
+
+
+def test_model_draft_and_review_keep_full_size_ragflow_passage() -> None:
+    """Retain a valid maximum-size passage through both model calls."""
+    source = AnswerSource.model_validate(
+        {"source_id": "long", "title": "Long passage", "source_url": "https://example.test/long"}
+    )
+    excerpt = "文" * 12000
+    evidence = (Evidence(source, excerpt),)
+    scoped = ScopedInput("question", (), evidence=evidence)
+    seen: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        data = json.loads(json.loads(request.content)["messages"][1]["content"])
+        assert data["evidence"] == [{"source_id": "long", "excerpt": excerpt}]
+        if "allowed_action_codes" in data:
+            seen.append("draft")
+            result = {"text": "答复", "source_ids": ["long"], "action_codes": [], "followups": [], "medical": False}
+        else:
+            seen.append("review")
+            result = {"approved": True}
+        return httpx.Response(
+            200, json={"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(result)}}]}
+        )
+
+    async def exercise() -> None:
+        model = OpenAICompatibleModel(httpx.MockTransport(respond), "http://127.0.0.1:8000/v1", "test")
+        draft = await model.draft(scoped, evidence)
+        answer = Answer(answer_id="a", text=draft.text, sources=[source], actions=[], followups=[])
+        assert await model.review(scoped, answer)
+
+    asyncio.run(exercise())
+    assert seen == ["draft", "review"]

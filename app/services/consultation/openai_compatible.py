@@ -12,6 +12,7 @@ import httpx
 from langfuse import Langfuse
 
 from app.core.langgraph.consultation_graph import (
+    MAX_EVIDENCE_EXCERPT_CHARACTERS,
     Candidate,
     ClarificationField,
     ConsultationRoute,
@@ -35,7 +36,7 @@ _PERSONAL_NUMBER = re.compile(r"\d(?:[ －—·()（）-]*\d){6,}")
 
 
 _MAX_EVIDENCE_PASSAGES = 8
-_MAX_EVIDENCE_CHARACTERS = 6000
+_MAX_EVIDENCE_CHARACTERS = MAX_EVIDENCE_EXCERPT_CHARACTERS
 
 
 def _ranked_passages(evidence: tuple[Evidence, ...]) -> list[dict[str, str]]:

@@ -26,6 +26,9 @@ from app.services.consultation.repository import GenerationLease, RepositoryErro
 from app.services.consultation.safety import ConsultationTurn, SafetyDecision, SafetyGate, ValidatedImage
 
 
+MAX_EVIDENCE_EXCERPT_CHARACTERS = 12_000
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class Evidence:
     """A trusted applicable source with its supporting passage."""

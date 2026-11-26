@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 import httpx
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
-from app.core.langgraph.consultation_graph import Evidence, ScopedInput
+from app.core.langgraph.consultation_graph import MAX_EVIDENCE_EXCERPT_CHARACTERS, Evidence, ScopedInput
 from app.schemas.consultation import Answer, AnswerSource
 from app.services.consultation.provider_http import ProviderUnavailable, bounded_request, parse_json
 
@@ -148,7 +148,7 @@ class RAGFlow:
                 or chunk.get("dataset_id") != doc.dataset_id
                 or not isinstance(excerpt, str)
                 or not excerpt.strip()
-                or len(excerpt) > 12000
+                or len(excerpt) > MAX_EVIDENCE_EXCERPT_CHARACTERS
             ):
                 continue
             evidence.append(Evidence(doc.source, excerpt))
