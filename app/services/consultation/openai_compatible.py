@@ -2,19 +2,135 @@
 
 import base64
 import json
+import re
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from math import isfinite
-from typing import Literal
+from typing import Literal, cast
 
 import httpx
 from langfuse import Langfuse
 
-from app.core.langgraph.consultation_graph import Candidate, Evidence, ScopedInput
+from app.core.langgraph.consultation_graph import (
+    Candidate,
+    ClarificationField,
+    ConsultationRoute,
+    Evidence,
+    RouteKind,
+    ScopedInput,
+)
 from app.schemas.consultation import MAX_IMAGE_BYTES, Answer, AnswerAction
-from app.services.consultation.prompts import DRAFT_PROMPT, REVIEW_PROMPT, SAFETY_ASSESSMENT_PROMPT, SCOPE_PROMPT
+from app.services.consultation.prompts import (
+    DRAFT_PROMPT,
+    REVIEW_PROMPT,
+    ROUTING_PROMPT,
+    SAFETY_ASSESSMENT_PROMPT,
+    SCOPE_PROMPT,
+)
 from app.services.consultation.provider_http import ProviderUnavailable, bounded_request, parse_json
 from app.services.consultation.safety import SafetyDecision, ValidatedImage
+
+
+_PERSONAL_NUMBER = re.compile(r"\d(?:[ －—·()（）-]*\d){6,}")
+
+
+_MAX_EVIDENCE_PASSAGES = 8
+_MAX_EVIDENCE_CHARACTERS = 6000
+
+
+def _ranked_passages(evidence: tuple[Evidence, ...]) -> list[dict[str, str]]:
+    remaining = _MAX_EVIDENCE_CHARACTERS
+    passages: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for item in evidence:
+        excerpt = item.excerpt.strip()
+        source_id = item.source.source_id
+        key = (source_id, excerpt)
+        if not excerpt or len(excerpt) > remaining or key in seen:
+            continue
+        passages.append({"source_id": source_id, "excerpt": excerpt})
+        seen.add(key)
+        remaining -= len(excerpt)
+        if len(passages) == _MAX_EVIDENCE_PASSAGES or remaining == 0:
+            break
+    return passages
+
+
+def _completion_response(body: bytes) -> tuple[str, object]:
+    envelope = parse_json(body)
+    if not isinstance(envelope, dict):
+        raise ProviderUnavailable
+    try:
+        choice = envelope["choices"][0]
+        if not isinstance(choice, dict) or choice.get("finish_reason") != "stop":
+            raise ProviderUnavailable
+        value = choice["message"]["content"]
+        if not isinstance(value, str):
+            raise ProviderUnavailable
+    except (KeyError, IndexError, TypeError):
+        raise ProviderUnavailable from None
+    return value, envelope.get("usage")
+
+
+def _streamed_completion_response(body: bytes) -> tuple[str, object]:
+    # Upstream deltas remain private until the full completion has passed application review.
+    try:
+        lines = body.decode("utf-8").split("\n")
+    except UnicodeError:
+        raise ProviderUnavailable from None
+
+    data_lines: list[str] = []
+    content: list[str] = []
+    usage: object = None
+    finished = done = False
+    for raw_line in lines:
+        line = raw_line.removesuffix("\r")
+        if line.startswith("data:"):
+            data_lines.append(line[5:].removeprefix(" "))
+        if line or not data_lines:
+            continue
+
+        data = "\n".join(data_lines)
+        data_lines.clear()
+        if done:
+            raise ProviderUnavailable
+        if data == "[DONE]":
+            done = True
+            continue
+
+        event = parse_json(data)
+        if not isinstance(event, dict):
+            raise ProviderUnavailable
+        choices = event.get("choices")
+        if not isinstance(choices, list) or len(choices) > 1:
+            raise ProviderUnavailable
+        if isinstance(event.get("usage"), dict):
+            usage = event["usage"]
+        if not choices:
+            continue
+
+        choice = choices[0]
+        if finished or not isinstance(choice, dict) or choice.get("index") != 0:
+            raise ProviderUnavailable
+        delta = choice.get("delta")
+        if not isinstance(delta, dict):
+            raise ProviderUnavailable
+        value = delta.get("content")
+        if value is not None:
+            if not isinstance(value, str):
+                raise ProviderUnavailable
+            content.append(value)
+
+        reason = choice.get("finish_reason")
+        if reason is not None:
+            if reason != "stop":
+                raise ProviderUnavailable
+            finished = True
+
+    value = "".join(content)
+    if not done or not finished or data_lines or len(value) > 32768:
+        raise ProviderUnavailable
+    return value, usage
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,6 +151,8 @@ class OpenAICompatibleModel:
     temperature: float | None = None
     top_p: float | None = None
     trace_client: Langfuse | None = field(default=None, repr=False)
+    qwen_disable_thinking: bool = False
+    stream: bool = False
 
     def __post_init__(self) -> None:
         """Validate deployment settings before processing consultation data."""
@@ -60,6 +178,8 @@ class OpenAICompatibleModel:
             raise ValueError("invalid consultation temperature")
         if self.top_p is not None and (not isfinite(self.top_p) or not 0 <= self.top_p <= 1):
             raise ValueError("invalid consultation top_p")
+        if self.deepseek_disable_thinking and self.qwen_disable_thinking:
+            raise ValueError("choose a single consultation model thinking control")
         object.__setattr__(self, "base_url", str(url).rstrip("/"))
 
     async def _chat(
@@ -90,6 +210,11 @@ class OpenAICompatibleModel:
             payload["response_format"] = {"type": "json_object"}
         if self.deepseek_disable_thinking:
             payload["thinking"] = {"type": "disabled"}
+        if self.qwen_disable_thinking:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
+        if self.stream:
+            payload["stream"] = True
+            payload["stream_options"] = {"include_usage": True}
         if self.temperature is not None:
             payload["temperature"] = self.temperature
         if self.top_p is not None:
@@ -110,38 +235,32 @@ class OpenAICompatibleModel:
             else nullcontext()
         )
         with observation as generation:
-            body, _ = await bounded_request(
+            body, content_type = await bounded_request(
                 self.transport,
                 "POST",
                 endpoint,
                 headers={"Authorization": f"Bearer {self.api_key}"} if self.api_key else {},
                 payload=payload,
                 timeout=self.timeout_seconds,
-                max_bytes=32768,
+                max_bytes=4 * 1024 * 1024 if self.stream else 32768,
             )
-            envelope = parse_json(body)
-            try:
-                choice = envelope["choices"][0] if isinstance(envelope, dict) else None
-                if not isinstance(choice, dict) or choice.get("finish_reason") != "stop":
+            if self.stream:
+                if content_type != "text/event-stream":
                     raise ProviderUnavailable
-                value = choice["message"]["content"]
-                if not isinstance(value, str):
-                    raise ProviderUnavailable
-            except (KeyError, IndexError, TypeError):
-                raise ProviderUnavailable from None
+                value, usage = _streamed_completion_response(body)
+            else:
+                value, usage = _completion_response(body)
             result = parse_json(value)
             if not isinstance(result, dict):
                 raise ProviderUnavailable
-            if generation is not None and isinstance(envelope, dict):
-                usage = envelope.get("usage")
-                if isinstance(usage, dict):
-                    generation.update(
-                        usage_details={
-                            key: usage[key]
-                            for key in ("prompt_tokens", "completion_tokens", "total_tokens")
-                            if type(usage.get(key)) is int and usage[key] >= 0
-                        }
-                    )
+            if generation is not None and isinstance(usage, dict):
+                generation.update(
+                    usage_details={
+                        key: usage[key]
+                        for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+                        if type(usage.get(key)) is int and usage[key] >= 0
+                    }
+                )
             return result
 
     async def assess_safety(
@@ -196,16 +315,54 @@ class OpenAICompatibleModel:
             raise ProviderUnavailable
         return result["in_scope"]
 
+    async def route_question(self, scoped: ScopedInput) -> ConsultationRoute:
+        """Build a typed route and accept only a suitable contextual search hint."""
+        result = await self._chat(
+            ROUTING_PROMPT,
+            {"question": scoped.text, "history": scoped.history},
+            scoped.images,
+            operation="scope",
+        )
+        if result.keys() != {"kind", "missing", "retrieval_query", "medical"}:
+            raise ProviderUnavailable
+        raw_kind = result["kind"]
+        missing = result["missing"]
+        medical = result["medical"]
+        if raw_kind not in ("answer", "clarify", "legal_handoff", "out_of_scope") or not isinstance(medical, bool):
+            raise ProviderUnavailable
+        kind = cast(RouteKind, raw_kind)
+        if kind == "clarify":
+            if missing not in ("procedure", "region", "applicant", "stage", "topic"):
+                raise ProviderUnavailable
+            return ConsultationRoute(kind, missing=cast(ClarificationField, missing))
+        if missing is not None:
+            raise ProviderUnavailable
+        if kind != "answer":
+            return ConsultationRoute(kind)
+
+        hint = result["retrieval_query"]
+        query = hint.strip() if scoped.history and isinstance(hint, str) else ""
+        if (
+            not 0 < len(query) <= 200
+            or not all(char.isalnum() or char in " ，。？！、；：-－—·《》（）()“”" for char in query)
+            or not any(char.isalpha() for char in query)
+            or _PERSONAL_NUMBER.search(query)
+        ):
+            query = ""
+        return ConsultationRoute("answer", retrieval_query=query or None, medical=medical)
+
     async def draft(self, scoped: ScopedInput, evidence: tuple[Evidence, ...]) -> Candidate:
         """Draft using approved excerpts and cite only current evidence IDs."""
-        passages = {item.source.source_id: item.excerpt for item in evidence}
+        passages = _ranked_passages(evidence)
         if not passages:
             raise ProviderUnavailable
+        source_ids = {passage["source_id"] for passage in passages}
         actions = {action.action_code: action for action in self.allowed_actions}
         result = await self._chat(
             DRAFT_PROMPT,
             {
                 "question": scoped.text,
+                "retrieval_query": scoped.retrieval_query,
                 "history": scoped.history,
                 "evidence": passages,
                 "allowed_action_codes": list(actions),
@@ -220,8 +377,11 @@ class OpenAICompatibleModel:
         if (
             not isinstance(ids, list)
             or not ids
-            or any(not isinstance(item, str) or item not in passages for item in ids)
+            or any(not isinstance(item, str) or item not in source_ids for item in ids)
         ):
+            raise ProviderUnavailable
+        medical = result.get("medical")
+        if type(medical) is not bool:
             raise ProviderUnavailable
         followups = result.get("followups", [])
         codes = result.get("action_codes", [])
@@ -238,16 +398,26 @@ class OpenAICompatibleModel:
         ):
             raise ProviderUnavailable
         return Candidate(
-            answer, tuple(dict.fromkeys(ids)), tuple(actions[code] for code in dict.fromkeys(codes)), tuple(followups)
+            answer,
+            tuple(dict.fromkeys(ids)),
+            tuple(actions[code] for code in dict.fromkeys(codes)),
+            tuple(followups),
+            medical=medical,
         )
 
     async def review(self, scoped: ScopedInput, answer: Answer) -> bool:
-        """Reject unsafe output and fail closed on ambiguous review."""
+        """Review the displayed result against the cited excerpts."""
+        source_ids = {source.source_id for source in answer.sources}
+        passages = [passage for passage in _ranked_passages(scoped.evidence) if passage["source_id"] in source_ids]
+        if not passages or {passage["source_id"] for passage in passages} != source_ids:
+            return False
         try:
             result = await self._chat(
                 REVIEW_PROMPT,
                 {
                     "question": scoped.text,
+                    "retrieval_query": scoped.retrieval_query,
+                    "evidence": passages,
                     "draft": answer.text,
                     "followups": answer.followups,
                     "actions": [action.model_dump(mode="json") for action in answer.actions],

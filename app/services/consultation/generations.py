@@ -31,6 +31,7 @@ class ReviewedGeneration:
     unanswered: bool = False
     effective: bool = True
     risk: RiskNotice | None = None
+    clarification: bool = False
 
 
 type AdmissionCheck = Callable[[PlatformPrincipal, str, GenerationCreate], Awaitable[RiskNotice | None]]
@@ -134,7 +135,7 @@ async def run_one(
         if (
             lease.regeneration_target is not None
             and reviewed.risk is None
-            and (reviewed.answer is None or not reviewed.effective or reviewed.unanswered)
+            and (reviewed.answer is None or not reviewed.effective or reviewed.unanswered or reviewed.clarification)
         ):
             await repository.finish(lease, failure=FailurePayload(code="GENERATION_FAILED", retryable=True))
             return True
@@ -145,5 +146,6 @@ async def run_one(
             unanswered=reviewed.unanswered,
             effective=reviewed.effective,
             risk=reviewed.risk,
+            clarification=reviewed.clarification,
         )
     return True

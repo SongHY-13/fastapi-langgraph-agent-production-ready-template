@@ -15,11 +15,12 @@ from pydantic import AnyUrl
 from alembic import command
 from alembic.config import Config
 from app.api.v1.consultations import router
-from app.services.consultation.generations import ConsultationRuntime
+from app.services.consultation.generations import ConsultationRuntime, ReviewedGeneration, run_one
 from app.schemas.consultation import Answer, GenerationCreate, ImageAttachment, RiskNotice
 from app.services.consultation.identity import PlatformPrincipal, PlatformAuthenticationRequired, authenticate_platform
 from app.services.consultation.repository import (
     ConsultationRepository,
+    GenerationLease,
     SubmissionPriority,
     RepositoryError,
     fingerprint,
@@ -263,9 +264,9 @@ def test_worker_risk_and_advisory_outcomes(isolated_dsn: _IsolatedDatabase) -> N
         principal = PlatformPrincipal("platform", "tenant", "alice")
         reply = Answer(answer_id="reviewed", text="Reviewed", sources=[], actions=[], followups=[])
 
-        async def register(key: str) -> str:
+        async def register(key: str, question: str = "Question") -> str:
             result = await repository.create_or_get(
-                principal, "session", GenerationCreate(client_message_id=key, input_type="text", text="Question")
+                principal, "session", GenerationCreate(client_message_id=key, input_type="text", text=question)
             )
             return result.generation_id
 
@@ -282,9 +283,27 @@ def test_worker_risk_and_advisory_outcomes(isolated_dsn: _IsolatedDatabase) -> N
         await repository.cancel(principal, cancelled, None, "request")
         assert not await repository.finish(lease, answer=reply, unanswered=True, effective=False)
 
-        second = await register("two")
-        lease = await repository.claim()
+        clarification = await register("clarify", "我想办一下")
+        clarifying_answer = Answer(
+            answer_id="clarification", text="您具体想办什么？", sources=[], actions=[], followups=[]
+        )
+
+        async def clarify(_lease: GenerationLease) -> ReviewedGeneration:
+            return ReviewedGeneration(clarifying_answer, effective=False, clarification=True)
+
+        assert await run_one(repository, clarify)
+        restarted = ConsultationRepository(isolated_dsn.dsn)
+        clarified = await restarted.get(principal, clarification)
+        assert clarified.status == "completed" and clarified.answer == clarifying_answer and clarified.advisory is None
+        with pytest.raises(RepositoryError, match="REGENERATION_NOT_ALLOWED"):
+            await restarted.regenerate(
+                principal, "session", clarifying_answer.answer_id, "key", [], request_id="request"
+            )
+
+        second = await register("two", "申请入所")
+        lease = await restarted.claim()
         assert lease and lease.generation_id == second
+        assert lease.history == (("我想办一下", "您具体想办什么？"),)
         assert await repository.finish(lease, answer=reply, unanswered=True, effective=False)
         result = await repository.get(principal, second)
         assert result.advisory and result.advisory.reason == "consecutive_unanswered"

@@ -1,0 +1,82 @@
+[
+  {
+    "source": {
+      "source_id": "drug-basics",
+      "title": "毒品基础知识(1).docx",
+      "source_url": "https://source.example.invalid/drug-basics",
+      "document_number": null,
+      "effective_status": null
+    },
+    "dataset_id": "REPLACE_WITH_KB_DRUG_KNOWLEDGE_DATASET_ID",
+    "document_id": "REPLACE_WITH_DRUG_BASICS_DOCUMENT_ID",
+    "published_version": "REPLACE_WITH_REVIEWED_PUBLICATION_VERSION",
+    "status": "draft",
+    "jurisdiction": null,
+    "effective_from": null,
+    "effective_until": null
+  },
+  {
+    "source": {
+      "source_id": "drug-knowledge",
+      "title": "毒品相关知识.docx",
+      "source_url": "https://source.example.invalid/drug-knowledge",
+      "document_number": null,
+      "effective_status": null
+    },
+    "dataset_id": "REPLACE_WITH_KB_DRUG_KNOWLEDGE_DATASET_ID",
+    "document_id": "REPLACE_WITH_DRUG_KNOWLEDGE_DOCUMENT_ID",
+    "published_version": "REPLACE_WITH_REVIEWED_PUBLICATION_VERSION",
+    "status": "draft",
+    "jurisdiction": null,
+    "effective_from": null,
+    "effective_until": null
+  },
+  {
+    "source": {
+      "source_id": "rehab-regulation-mps",
+      "title": "戒毒条例-公安部网站.pdf",
+      "source_url": "https://source.example.invalid/rehab-regulation-mps",
+      "document_number": null,
+      "effective_status": null
+    },
+    "dataset_id": "REPLACE_WITH_KB_POLICY_DATASET_ID",
+    "document_id": "REPLACE_WITH_REHAB_REGULATION_MPS_DOCUMENT_ID",
+    "published_version": "REPLACE_WITH_REVIEWED_PUBLICATION_VERSION",
+    "status": "draft",
+    "jurisdiction": null,
+    "effective_from": null,
+    "effective_until": null
+  },
+  {
+    "source": {
+      "source_id": "rehab-regulation-gazette",
+      "title": "戒毒条例__增刊2019·1国务院公报pdf.pdf",
+      "source_url": "https://source.example.invalid/rehab-regulation-gazette",
+      "document_number": null,
+      "effective_status": null
+    },
+    "dataset_id": "REPLACE_WITH_KB_POLICY_DATASET_ID",
+    "document_id": "REPLACE_WITH_REHAB_REGULATION_GAZETTE_DOCUMENT_ID",
+    "published_version": "REPLACE_WITH_REVIEWED_PUBLICATION_VERSION",
+    "status": "draft",
+    "jurisdiction": null,
+    "effective_from": null,
+    "effective_until": null
+  },
+  {
+    "source": {
+      "source_id": "ai-consultation-part-eight",
+      "title": "第八部分AI咨询.docx",
+      "source_url": "https://source.example.invalid/ai-consultation-part-eight",
+      "document_number": null,
+      "effective_status": null
+    },
+    "dataset_id": "REPLACE_WITH_KB_DRUG_KNOWLEDGE_DATASET_ID",
+    "document_id": "REPLACE_WITH_AI_CONSULTATION_PART_EIGHT_DOCUMENT_ID",
+    "published_version": "REPLACE_WITH_REVIEWED_PUBLICATION_VERSION",
+    "status": "draft",
+    "jurisdiction": null,
+    "effective_from": null,
+    "effective_until": null
+  }
+]

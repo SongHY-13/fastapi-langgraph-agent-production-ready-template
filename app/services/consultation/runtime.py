@@ -12,7 +12,7 @@ from dataclasses import dataclass, replace
 from fastapi import FastAPI
 from langchain_core.callbacks import BaseCallbackHandler
 
-from app.core.langgraph.consultation_graph import ConsultationWorkflow, Evidence, InScope, ScopedInput
+from app.core.langgraph.consultation_graph import ConsultationWorkflow, Evidence, InScope, RouteQuestion, ScopedInput
 from app.core.logging import logger
 from app.core.observability import langfuse_callback_handler
 from app.schemas.consultation import Answer, GenerationCreate, ImageAttachment, RiskNotice
@@ -52,6 +52,8 @@ def compose_consultation(
     retrieval_scope: RetrievalScope,
     model: OpenAICompatibleModel,
     in_scope: InScope,
+    route_question: RouteQuestion | None = None,
+    legal_aid_action_code: str | None = None,
     image_resolver: ImageResolver | None = None,
     trace_handler: BaseCallbackHandler | None = None,
     lease_seconds: int = 60,
@@ -104,6 +106,8 @@ def compose_consultation(
         model.review,
         in_scope,
         allowed_actions=model.allowed_actions,
+        route_question=route_question,
+        legal_aid_action_code=legal_aid_action_code,
         verify_citations=verify_citations,
         resolve_images=image_resolver.resolve_lease if image_resolver is not None else None,
         trace_handler=trace_handler or langfuse_callback_handler,

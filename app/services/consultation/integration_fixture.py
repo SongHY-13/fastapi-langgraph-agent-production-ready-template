@@ -119,12 +119,13 @@ def _model_response(payload: dict[str, object]) -> httpx.Response:
     if scenario not in _GROUNDED_SCENARIOS or (scenario == _IMAGE and not isinstance(content, list)):
         return httpx.Response(400)
     result: dict[str, object]
-    if "evidence" in data:
+    if "allowed_action_codes" in data:
         result = {
             "text": _ANSWER,
             "source_ids": [_SOURCE_ID],
             "action_codes": [_ACTION_CODE],
             "followups": [_NO_EVIDENCE, _HUMAN],
+            "medical": False,
         }
     else:
         result = {"approved": data.get("draft") == _ANSWER}

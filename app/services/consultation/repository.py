@@ -414,7 +414,9 @@ class ConsultationRepository:
                 SELECT prior.text, g.answer ->> 'text' AS answer FROM consultation_turns current_turn
                 JOIN consultation_turns prior ON prior.session_id = current_turn.session_id
                     AND (prior.created_at, prior.id) < (current_turn.created_at, current_turn.id)
-                JOIN consultation_generations g ON g.turn_id = prior.id AND g.is_current
+                JOIN consultation_generations g ON g.turn_id = prior.id AND (
+                    g.is_current OR (g.turn_outcome = 'clarification' AND g.status = 'completed')
+                )
                 WHERE current_turn.id = %s ORDER BY prior.created_at DESC, prior.id DESC LIMIT 8
                 """,
                 (row["turn_id"],),
@@ -452,8 +454,19 @@ class ConsultationRepository:
         unanswered: bool = False,
         effective: bool = True,
         risk: RiskNotice | None = None,
+        clarification: bool = False,
     ) -> bool:
         """Publish reviewed text, metadata and terminal state in one transaction."""
+        if clarification and (
+            answer is None
+            or advisory is not None
+            or failure is not None
+            or risk is not None
+            or unanswered
+            or effective
+            or lease.regeneration_target is not None
+        ):
+            raise ValueError("clarification requires a standalone non-effective answer")
         if (failure is None) == (answer is None and advisory is None and risk is None):
             raise ValueError("provide either a reviewed answer or failure")
         if risk is not None and (answer is not None or advisory is not None or unanswered):
@@ -462,19 +475,23 @@ class ConsultationRepository:
         answer_data = answer.model_dump(mode="json") if answer is not None else None
         advisory_data = advisory.model_dump(mode="json") if advisory is not None else None
         outcome = "unanswered" if unanswered else "effective" if answer is not None and effective else None
+        if clarification:
+            outcome = "clarification"
+        counts_for_advisory = outcome in {"unanswered", "effective"}
         async with await AsyncConnection[DictRow].connect(self._dsn, row_factory=dict_row) as conn:
-            if outcome is not None or risk is not None:
+            if counts_for_advisory or risk is not None:
                 await conn.execute(
                     "SELECT id FROM consultation_sessions WHERE id = %s FOR UPDATE", (lease.session_id,)
                 )
-            if outcome is not None:
+            if counts_for_advisory:
                 prior = await conn.execute(
                     """
                     SELECT EXISTS (
-                        SELECT 1 FROM consultation_generations WHERE turn_id = %s AND turn_outcome IS NOT NULL
+                        SELECT 1 FROM consultation_generations
+                        WHERE turn_id = %s AND turn_outcome IN ('effective', 'unanswered')
                     ) AS duplicate, (
                         SELECT turn_outcome FROM consultation_generations
-                        WHERE session_id = %s AND turn_outcome IS NOT NULL
+                        WHERE session_id = %s AND turn_outcome IN ('effective', 'unanswered')
                         ORDER BY finished_at DESC, id DESC LIMIT 1
                     ) AS latest
                     """,

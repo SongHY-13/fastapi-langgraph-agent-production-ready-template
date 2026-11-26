@@ -21,6 +21,8 @@ wheels/
 # Customer deployment values and model endpoint inventory
 /config/consultation/customer.env
 /config/consultation/ragflow-models.json
+/config/consultation/publication-catalog.json
+/config/consultation/risk-policy.json
 
 # Workspace-local development tools and generated runtime files
 .local-tools/

@@ -68,10 +68,70 @@ def test_model_configures_output_limit_and_explicit_sampling(endpoint: str, key:
     }
 
 
+def _stream_response(*events: object) -> httpx.Response:
+    body = "".join(
+        f"data: {event if event == '[DONE]' else json.dumps(event, ensure_ascii=False)}\r\n\r\n" for event in events
+    )
+    return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=body.encode())
+
+
+def _chunk(*, content: str | None = None, finish_reason: str | None = None) -> dict[str, object]:
+    delta = {"content": content} if content is not None else {}
+    return {"choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]}
+
+
+def test_qwen_stream_buffers_structured_content_and_requests_usage() -> None:
+    """Read the provider's full non-thinking stream before returning structured output."""
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        assert payload["chat_template_kwargs"] == {"enable_thinking": False}
+        assert "thinking" not in payload
+        assert payload["stream"] is True
+        assert payload["stream_options"] == {"include_usage": True}
+        return _stream_response(
+            {"choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]},
+            _chunk(content='{"in_'),
+            _chunk(content='scope": true}'),
+            _chunk(finish_reason="stop"),
+            {"choices": [], "usage": {"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20}},
+            "[DONE]",
+        )
+
+    model = OpenAICompatibleModel(
+        httpx.MockTransport(respond), "http://model/v1", "qwen3.8", qwen_disable_thinking=True, stream=True
+    )
+    assert asyncio.run(model.is_in_scope(ScopedInput("咨询", ())))
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        (),
+        (_chunk(finish_reason="stop"),),
+        ("[DONE]",),
+        (_chunk(finish_reason="length"), "[DONE]"),
+        (_chunk(finish_reason="stop"), _chunk(content="unexpected text"), "[DONE]"),
+        (_chunk(finish_reason="stop"), "[DONE]", _chunk(content="unexpected text")),
+    ],
+)
+def test_qwen_stream_rejects_truncated_or_unfinished_output(tail: tuple[object, ...]) -> None:
+    """Discard even a valid JSON object when generation fails to finish normally."""
+    model = OpenAICompatibleModel(
+        httpx.MockTransport(lambda request: _stream_response(_chunk(content='{"in_scope": true}'), *tail)),
+        "http://model/v1",
+        "qwen3.8",
+        stream=True,
+    )
+    with pytest.raises(ProviderUnavailable):
+        asyncio.run(model.is_in_scope(ScopedInput("咨询", ())))
+
+
 @pytest.mark.parametrize(
     "options",
     [
         {"max_output_tokens": 0},
+        {"deepseek_disable_thinking": True, "qwen_disable_thinking": True},
         {"max_output_tokens": True},
         {"max_output_tokens": 1.5},
         {"temperature": -0.1},
@@ -171,10 +231,12 @@ def test_scope_transport_failure_raises_provider_failure() -> None:
         asyncio.run(model.is_in_scope(ScopedInput("咨询", ())))
 
 
+@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("status", [200, 503])
 def test_direct_model_trace_contains_metadata_without_consultation_content(
     monkeypatch: pytest.MonkeyPatch,
     status: int,
+    stream: bool,
 ) -> None:
     """Export real generation spans without raw prompts, credentials, images, or model output."""
     monkeypatch.delenv("LANGFUSE_PUBLIC_KEY", raising=False)
@@ -186,7 +248,16 @@ def test_direct_model_trace_contains_metadata_without_consultation_content(
     monkeypatch.setattr(client, "_otel_tracer", traces.get_tracer("consultation-test"))
 
     def respond(request: httpx.Request) -> httpx.Response:
-        return _response({"in_scope": True}) if status == 200 else httpx.Response(status)
+        if status != 200:
+            return httpx.Response(status)
+        if stream:
+            return _stream_response(
+                _chunk(content='{"in_scope": true}'),
+                _chunk(finish_reason="stop"),
+                {"choices": [], "usage": {"prompt_tokens": 12, "completion_tokens": 4}},
+                "[DONE]",
+            )
+        return _response({"in_scope": True})
 
     model = OpenAICompatibleModel(
         httpx.MockTransport(respond),
@@ -195,6 +266,7 @@ def test_direct_model_trace_contains_metadata_without_consultation_content(
         api_key="secret-marker",
         vision_approved=True,
         trace_client=client,
+        stream=stream,
     )
     scoped = ScopedInput("private-input-marker", (ValidatedImage("image/png", b"private-image-marker"),))
     try:
@@ -210,6 +282,11 @@ def test_direct_model_trace_contains_metadata_without_consultation_content(
         assert attributes["langfuse.observation.model.name"] == "qwen3.8"
         assert "langfuse.observation.input" not in attributes
         assert "langfuse.observation.output" not in attributes
+        if status == 200:
+            assert json.loads(str(attributes["langfuse.observation.usage_details"])) == {
+                "prompt_tokens": 12,
+                "completion_tokens": 4,
+            }
         rendered = str(attributes) + str(spans[0].events)
         assert "private-input-marker" not in rendered and "private-image-marker" not in rendered
         assert "secret-marker" not in rendered and "image_url" not in rendered and "in_scope" not in rendered

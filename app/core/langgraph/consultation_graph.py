@@ -1,8 +1,8 @@
 """Controlled consultation graph with request data held outside checkpoint state."""
 
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
-from typing import TypedDict
+from dataclasses import dataclass, replace
+from typing import Literal, TypedDict
 from uuid import uuid4
 
 from langchain_core.callbacks import BaseCallbackHandler
@@ -20,6 +20,7 @@ from app.schemas.consultation import (
     RiskNotice,
 )
 from app.services.consultation.generations import ReviewedGeneration
+from app.services.consultation.prompts import MEDICAL_DISCLAIMER
 from app.services.consultation.identity import PlatformPrincipal
 from app.services.consultation.repository import GenerationLease, RepositoryError
 from app.services.consultation.safety import ConsultationTurn, SafetyDecision, SafetyGate, ValidatedImage
@@ -40,6 +41,8 @@ class ScopedInput:
     text: str
     images: tuple[ValidatedImage, ...]
     history: tuple[tuple[str, str], ...] = ()
+    retrieval_query: str | None = None
+    evidence: tuple[Evidence, ...] = ()
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -50,6 +53,30 @@ class Candidate:
     source_ids: tuple[str, ...]
     actions: tuple[AnswerAction, ...] = ()
     followups: tuple[str, ...] = ()
+    medical: bool = False
+
+
+type RouteKind = Literal["answer", "clarify", "legal_handoff", "out_of_scope"]
+type ClarificationField = Literal["procedure", "region", "applicant", "stage", "topic"]
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class ConsultationRoute:
+    """Internal routing information for an input already reviewed for safety."""
+
+    kind: RouteKind
+    missing: ClarificationField | None = None
+    retrieval_query: str | None = None
+    medical: bool = False
+
+
+_CLARIFICATION_QUESTIONS: dict[ClarificationField, str] = {
+    "procedure": "请问你具体想办理哪项业务？",
+    "region": "请问你准备在哪个省或市办理？只需要告诉我地区。",
+    "applicant": "请问你想了解本人办理，还是家属代办的流程？",
+    "stage": "请问你目前准备首次申请，还是已经提交了申请？",
+    "topic": "你想具体了解哪项知识、政策或办理事项？",
+}
 
 
 type Retrieve = Callable[[ScopedInput], Awaitable[tuple[Evidence, ...]]]
@@ -57,6 +84,7 @@ type Draft = Callable[[ScopedInput, tuple[Evidence, ...]], Awaitable[Candidate]]
 type Review = Callable[[ScopedInput, Answer], Awaitable[bool]]
 type VerifyCitations = Callable[[Answer, tuple[Evidence, ...]], Awaitable[bool]]
 type InScope = Callable[[ScopedInput], Awaitable[bool]]
+type RouteQuestion = Callable[[ScopedInput], Awaitable[ConsultationRoute]]
 type ResolveImages = Callable[[GenerationLease], Awaitable[tuple[ValidatedImage, ...]]]
 
 
@@ -72,6 +100,7 @@ class _Run:
     result: GenerationResult | None = None
     unanswered: bool = False
     effective: bool = False
+    clarification: bool = False
 
 
 class ConsultationWorkflow:
@@ -90,6 +119,8 @@ class ConsultationWorkflow:
         resolve_images: ResolveImages | None = None,
         checkpointer: BaseCheckpointSaver | None = None,
         trace_handler: BaseCallbackHandler | None = None,
+        route_question: RouteQuestion | None = None,
+        legal_aid_action_code: str | None = None,
     ) -> None:
         """Build the graph with explicitly trusted provider contracts."""
         self.safety = safety
@@ -97,7 +128,14 @@ class ConsultationWorkflow:
         self._draft = draft
         self._review = review
         self._in_scope = in_scope
+        self._route_question = route_question
         self._allowed_actions = allowed_actions
+        legal_aid = next((action for action in allowed_actions if action.action_code == legal_aid_action_code), None)
+        self._legal_aid = (
+            legal_aid.model_copy(update={"params": {**legal_aid.params, "source": "ai_consultation"}})
+            if legal_aid is not None
+            else None
+        )
         self._verify_citations = verify_citations
         self._resolve_images = resolve_images
         self._trace_handler = trace_handler
@@ -131,10 +169,28 @@ class ConsultationWorkflow:
             return {"outcome": "clarification"}
 
         scoped = ScopedInput(turn.text, images, run.history)
-        if not await self._in_scope(scoped):
+        route = (
+            await self._route_question(scoped)
+            if self._route_question is not None
+            else ConsultationRoute("answer" if await self._in_scope(scoped) else "out_of_scope")
+        )
+        if route.kind == "clarify":
+            result.answer = self._message(_CLARIFICATION_QUESTIONS[route.missing or "topic"])
+            run.clarification = True
+            return {"outcome": "clarification"}
+        if route.kind == "legal_handoff":
+            result.answer = self._message(
+                "这涉及对具体个案的判断。建议咨询有资质的法律服务人员，结合你的情况确认下一步。"
+            )
+            if self._legal_aid is not None:
+                result.answer.actions = [self._legal_aid]
+            return {"outcome": "legal_handoff"}
+        if route.kind == "out_of_scope":
             result.answer = self._message("该问题超出本咨询的服务范围。")
             run.unanswered = True
             return {"outcome": "out_of_scope"}
+
+        scoped = replace(scoped, retrieval_query=route.retrieval_query)
         try:
             evidence = await self._retrieve(scoped)
         except Exception:
@@ -155,14 +211,17 @@ class ConsultationWorkflow:
                 or any(action not in self._allowed_actions for action in candidate.actions)
             ):
                 raise ValueError("unverified candidate")
+            text = candidate.text
+            if (route.medical or candidate.medical) and text.count(MEDICAL_DISCLAIMER) != 1:
+                text = f"{text.replace(MEDICAL_DISCLAIMER, '').strip()}\n\n{MEDICAL_DISCLAIMER}"
             answer = Answer(
                 answer_id=uuid4().hex,
-                text=candidate.text,
+                text=text,
                 sources=[sources[key] for key in dict.fromkeys(candidate.source_ids)],
                 actions=list(candidate.actions),
                 followups=list(candidate.followups),
             )
-            if not await self._review(scoped, answer):
+            if not await self._review(replace(scoped, evidence=evidence), answer):
                 raise ValueError("rejected candidate")
             if self._verify_citations is None or not await self._verify_citations(answer, evidence):
                 raise ValueError("citation approval expired")
@@ -240,4 +299,11 @@ class ConsultationWorkflow:
         assert result is not None
         if result.status != "completed":
             raise RepositoryError("GENERATION_FAILED")
-        return ReviewedGeneration(result.answer, result.advisory, run.unanswered, run.effective, result.risk)
+        return ReviewedGeneration(
+            result.answer,
+            result.advisory,
+            run.unanswered,
+            run.effective,
+            result.risk,
+            clarification=run.clarification,
+        )

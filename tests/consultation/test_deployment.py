@@ -1,6 +1,7 @@
 """Exercise the new deployment modes before any provider or database call."""
 
 import asyncio
+import json
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -21,7 +22,15 @@ from app.services.consultation.deployment import (
 )
 from app.services.consultation.identity import PlatformPrincipal
 from app.services.consultation.openai_compatible import OpenAICompatibleModel
-from app.services.consultation.safety import SafetyDecision, ValidatedImage
+from app.services.consultation.prompts import (
+    DRAFT_PROMPT,
+    MEDICAL_DISCLAIMER,
+    REVIEW_PROMPT,
+    ROUTING_PROMPT,
+    SAFETY_ASSESSMENT_PROMPT,
+)
+from app.services.consultation.repository import GenerationLease
+from app.services.consultation.safety import ConsultationTurn, SafetyDecision, ValidatedImage
 
 
 async def _classify(text: str, images: tuple[ValidatedImage, ...]) -> SafetyDecision:
@@ -34,7 +43,9 @@ async def _in_scope(scoped: ScopedInput) -> bool:
 
 
 def build_policy(model: OpenAICompatibleModel, transport: httpx.AsyncBaseTransport) -> DeploymentPolicy:
-    """Provide the synthetic policy for the configured deployment test."""
+    """Verify model options reach the adapter and provide the synthetic policy."""
+    assert model.qwen_disable_thinking
+    assert model.stream
     return DeploymentPolicy(_classify, _in_scope)
 
 
@@ -107,6 +118,8 @@ def test_configured_mode_uses_deployment_policy(monkeypatch: pytest.MonkeyPatch,
         "POLICY_MODULE": __name__,
         "MODEL_BASE_URL": "http://127.0.0.1:8100/v1",
         "MODEL_ID": "integration-model",
+        "MODEL_QWEN_DISABLE_THINKING": "true",
+        "MODEL_STREAM": "true",
         "RAGFLOW_BASE_URL": "http://127.0.0.1:8101",
         "RAGFLOW_API_KEY": "synthetic-key",
         "RAGFLOW_DATASET_IDS": '["integration-dataset"]',
@@ -127,3 +140,134 @@ def test_configured_mode_uses_deployment_policy(monkeypatch: pytest.MonkeyPatch,
             assert decision is not None and decision.status == "human_handoff_required"
 
     asyncio.run(start())
+
+
+def test_configured_mode_runs_built_in_text_routes_and_grounded_review(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Exercise the production wiring, including the real provider request and response contracts."""
+    catalog = tmp_path / "catalog.json"
+    catalog.write_text(
+        json.dumps(
+            [
+                {
+                    "source": {
+                        "source_id": "published-source",
+                        "title": "Test publication",
+                        "source_url": "https://example.test/source",
+                        "effective_status": "effective",
+                    },
+                    "dataset_id": "dataset",
+                    "document_id": "document",
+                    "published_version": "release",
+                    "status": "published",
+                    "jurisdiction": None,
+                    "effective_from": None,
+                    "effective_until": None,
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    for name, value in {
+        "CALLER_ID": "platform",
+        "TENANT_ID": "tenant",
+        "POLICY_MODULE": "app.services.consultation.risk_policy",
+        "RISK_POLICY_PATH": "config/consultation/risk-policy.draft.json",
+        "ALLOW_DRAFT_POLICY": "true",
+        "MODEL_BASE_URL": "http://127.0.0.1:8100/v1",
+        "MODEL_ID": "integration-model",
+        "RAGFLOW_BASE_URL": "http://127.0.0.1:8101",
+        "RAGFLOW_API_KEY": "synthetic-key",
+        "RAGFLOW_DATASET_IDS": '["dataset"]',
+        "RAGFLOW_RERANK_ID": "integration-reranker",
+        "CATALOG_PATH": str(catalog),
+        "PUBLISHED_VERSION": "release",
+    }.items():
+        monkeypatch.setenv(f"CONSULTATION_{name}", value)
+    monkeypatch.setattr(deployment, "_check_schema", AsyncMock())
+    monkeypatch.setattr(settings, "LANGFUSE_TRACING_ENABLED", False)
+
+    passages = ["面向普通咨询的健康知识。", "由专业人员评估。"]
+    calls: list[str] = []
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if request.url.path == "/api/v1/retrieval":
+            calls.append("retrieval")
+            assert body["question"] == "康复服务健康咨询"
+            assert body["dataset_ids"] == ["dataset"] and body["document_ids"] == ["document"]
+            assert body["rerank_id"] == "integration-reranker"
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "chunks": [
+                            {"dataset_id": "dataset", "document_id": "document", "content": text} for text in passages
+                        ]
+                    },
+                },
+            )
+        messages = body["messages"]
+        prompt = messages[0]["content"]
+        supplied = json.loads(messages[1]["content"])
+        if prompt == SAFETY_ASSESSMENT_PROMPT:
+            payload = {"kind": "normal", "risk_level": "none", "signals": []}
+        elif prompt == ROUTING_PROMPT:
+            calls.append("route")
+            question = supplied["question"]
+            if question == "我想办一下":
+                payload = {"kind": "clarify", "missing": "procedure", "retrieval_query": None, "medical": False}
+            elif question == "是否一定能撤销我的决定":
+                payload = {"kind": "legal_handoff", "missing": None, "retrieval_query": None, "medical": False}
+            else:
+                assert supplied["history"][0][0] == "康复服务"
+                payload = {"kind": "answer", "missing": None, "retrieval_query": "康复服务健康咨询", "medical": True}
+        elif prompt == DRAFT_PROMPT:
+            calls.append("draft")
+            assert [item["excerpt"] for item in supplied["evidence"]] == passages
+            payload = {
+                "text": "可以咨询专业人员。",
+                "source_ids": ["published-source"],
+                "action_codes": [],
+                "followups": [],
+                "medical": True,
+            }
+        else:
+            assert prompt == REVIEW_PROMPT
+            calls.append("review")
+            assert [item["excerpt"] for item in supplied["evidence"]] == passages
+            assert MEDICAL_DISCLAIMER in supplied["draft"]
+            payload = {"approved": True}
+        return httpx.Response(
+            200, json={"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(payload)}}]}
+        )
+
+    monkeypatch.setattr(deployment.httpx, "AsyncHTTPTransport", lambda **_: httpx.MockTransport(provider))
+
+    async def exercise() -> None:
+        async with consultation_deployment(ConsultationDeploymentSettings(mode="configured")) as (components, scope):
+            clarification = await components.workflow.run_consultation(ConsultationTurn("first", "我想办一下"))
+            assert clarification.answer and "办理哪项" in clarification.answer.text
+            referral = await components.workflow.run_consultation(ConsultationTurn("second", "是否一定能撤销我的决定"))
+            assert referral.answer and "法律服务" in referral.answer.text and not referral.answer.actions
+            result = await components.workflow.run_lease(
+                GenerationLease(
+                    "generation",
+                    "session",
+                    "turn",
+                    PlatformPrincipal(*scope, "subject"),
+                    "那这方面呢",
+                    "text",
+                    [],
+                    "token",
+                    1,
+                    history=(("康复服务", "想了解哪方面？"),),
+                )
+            )
+            assert result.answer and result.answer.text.count(MEDICAL_DISCLAIMER) == 1
+            assert [source.source_id for source in result.answer.sources] == ["published-source"]
+
+    asyncio.run(exercise())
+    assert calls == ["route", "route", "route", "retrieval", "draft", "review"]

@@ -2,12 +2,19 @@
 
 import asyncio
 import importlib
-from typing import Never
+from typing import Literal, Never
 
 import pytest
+from pydantic import AnyUrl
 
-from app.core.langgraph.consultation_graph import Candidate, ConsultationWorkflow, Evidence, ScopedInput
-from app.schemas.consultation import Answer, AnswerSource, ImageAttachment, RiskNotice
+from app.core.langgraph.consultation_graph import (
+    Candidate,
+    ConsultationRoute,
+    ConsultationWorkflow,
+    Evidence,
+    ScopedInput,
+)
+from app.schemas.consultation import Answer, AnswerAction, AnswerSource, ImageAttachment, RiskNotice
 from app.services.consultation.identity import PlatformPrincipal
 from app.services.consultation.repository import GenerationLease
 from app.services.consultation.safety import ConsultationTurn, SafetyDecision, SafetyGate, ValidatedImage
@@ -129,3 +136,90 @@ def test_worker_text_risk_precedes_attachment_resolution() -> None:
     )
     result = asyncio.run(workflow.run_lease(lease))
     assert result.risk == notice and result.answer is None
+
+
+@pytest.mark.parametrize("kind", ["clarify", "legal_handoff"])
+def test_business_route_finishes_before_retrieval(kind: Literal["clarify", "legal_handoff"]) -> None:
+    """Deliver a safe clarification or approved legal referral through the existing answer."""
+    action = AnswerAction(action_code="platform_legal_aid", label="法律援助", params={})
+
+    async def classify(text: str, images: tuple[ValidatedImage, ...]) -> SafetyDecision:
+        return SafetyDecision("normal")
+
+    async def route(scoped: ScopedInput) -> ConsultationRoute:
+        return ConsultationRoute("clarify", missing="procedure") if kind == "clarify" else ConsultationRoute(kind)
+
+    async def unused(*args: object) -> Never:
+        raise AssertionError("An early business route must not call the remaining providers")
+
+    workflow = ConsultationWorkflow(
+        SafetyGate(classify),
+        unused,
+        unused,
+        unused,
+        unused,
+        allowed_actions=(action,),
+        route_question=route,
+        legal_aid_action_code=action.action_code,
+    )
+    lease = GenerationLease(
+        "generation",
+        "session",
+        "turn",
+        PlatformPrincipal("platform", "tenant", "subject"),
+        "我想办理",
+        "text",
+        [],
+        "token",
+        1,
+    )
+    result = asyncio.run(workflow.run_lease(lease))
+    assert result.answer and not result.answer.sources
+    assert not result.unanswered and not result.effective
+    assert result.clarification == (kind == "clarify")
+    if kind == "clarify":
+        assert "办理" in result.answer.text and not result.answer.actions
+    else:
+        assert "法律" in result.answer.text
+        assert result.answer.actions == [
+            AnswerAction(action_code=action.action_code, label=action.label, params={"source": "ai_consultation"})
+        ]
+
+
+def test_resolved_query_and_medical_notice_reach_review_before_delivery() -> None:
+    """Keep the raw text and review the actual answer with its evidence and mandatory notice."""
+    disclaimer = "本内容不构成医疗建议，具体诊疗请遵医嘱"
+    source = AnswerSource(source_id="s", title="Source", source_url=AnyUrl("https://example.test"))
+    evidence = (Evidence(source, "Review passage"),)
+
+    async def classify(text: str, images: tuple[ValidatedImage, ...]) -> SafetyDecision:
+        assert text == "这个怎么办"
+        return SafetyDecision("normal")
+
+    async def route(scoped: ScopedInput) -> ConsultationRoute:
+        return ConsultationRoute("answer", retrieval_query="戒断管理", medical=True)
+
+    async def retrieve(scoped: ScopedInput) -> tuple[Evidence, ...]:
+        assert scoped.text == "这个怎么办" and scoped.retrieval_query == "戒断管理"
+        return evidence
+
+    async def draft(scoped: ScopedInput, passages: tuple[Evidence, ...]) -> Candidate:
+        assert passages == evidence
+        return Candidate("经过审校的医学科普。", ("s",))
+
+    async def review(scoped: ScopedInput, answer: Answer) -> bool:
+        assert scoped.text == "这个怎么办" and scoped.evidence == evidence
+        assert answer.text.count(disclaimer) == 1
+        return True
+
+    async def unused(*args: object) -> Never:
+        raise AssertionError("Configured routing replaces the legacy scope call")
+
+    async def verify(answer: Answer, passages: tuple[Evidence, ...]) -> bool:
+        return True
+
+    workflow = ConsultationWorkflow(
+        SafetyGate(classify), retrieve, draft, review, unused, route_question=route, verify_citations=verify
+    )
+    result = asyncio.run(workflow.run_consultation(ConsultationTurn("request", "这个怎么办")))
+    assert result.answer and result.answer.text.endswith(disclaimer)

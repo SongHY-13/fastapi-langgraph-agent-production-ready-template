@@ -98,6 +98,40 @@ RetrievalResult
 
 时间以明确时区的业务时点判断，约定日期边界为生效日包含、失效时点不包含。空失效日只表示暂未给定结束时间，不代表已审核有效；未提供地域或政策有效性时，不据此自动推断适用政策。
 
+### 登记客户已入库资料
+
+从仓库根目录复制[发布目录样例](../../config/consultation/publication-catalog.example.json)为 `config/consultation/publication-catalog.json`。样例已列出当前两库五份原始资料，全部为 `draft`。
+
+| RAGFlow 知识库名 | 原始文件名 |
+| --- | --- |
+| `kb-drug-knowledge` | `毒品基础知识(1).docx` |
+| `kb-drug-knowledge` | `毒品相关知识.docx` |
+| `kb-drug-knowledge` | `第八部分AI咨询.docx` |
+| `kb-policy` | `戒毒条例-公安部网站.pdf` |
+| `kb-policy` | `戒毒条例__增刊2019·1国务院公报pdf.pdf` |
+
+1. 从能访问客户 RAGFlow 的部署环境读取知识库和文档 ID。先将 `CONSULTATION_RAGFLOW_BASE_URL` 与 `CONSULTATION_RAGFLOW_API_KEY` 放入终端环境，再按下方命令查询。检查 HTTP 请求成功且 JSON `code` 为 `0`。知识库 ID 在 `data[].id`，文档 ID 在 `data.docs[].id`，按原始文件名逐份匹配。返回多份同名文件时，核对解析内容和审核版本后再选择。确认拟发布文档已成功解析且有可检索片段。
+2. 在目录中填写实际 `dataset_id` 和 `document_id`，将对应的两库 ID 填入 `CONSULTATION_RAGFLOW_DATASET_IDS`。按专业审校结论填写展示标题、可对用户公开访问的 HTTPS 原文地址、文号、地域与有效期。`source.example.invalid` 仅供占位。两份《戒毒条例》分别核对版本和有效性，按实际审校结论发布。
+3. 对已确认的记录填入同一发布批次版本，并在 `CONSULTATION_PUBLISHED_VERSION` 使用该版本。只有通过审校且确认适用的记录才将 `status` 改为 `published`、`source.effective_status` 改为 `effective`。日期字段使用带时区的时间。保留草稿时，后端会跳过对应文档。启用前核对 `CONSULTATION_CATALOG_PATH` 指向已填写的文件，并执行本页第 10 节的受限检索和引用验收。
+
+```bash
+for dataset_name in kb-drug-knowledge kb-policy
+do
+  curl --fail-with-body --silent --show-error --get \
+    "${CONSULTATION_RAGFLOW_BASE_URL%/}/api/v1/datasets" \
+    --header "Authorization: Bearer ${CONSULTATION_RAGFLOW_API_KEY}" \
+    --data-urlencode "name=${dataset_name}"
+done
+
+# 分别把 dataset_id 设为上一步查到的两库实际 ID，然后运行。
+curl --fail-with-body --silent --show-error --get \
+  "${CONSULTATION_RAGFLOW_BASE_URL%/}/api/v1/datasets/${dataset_id}/documents" \
+  --header "Authorization: Bearer ${CONSULTATION_RAGFLOW_API_KEY}" \
+  --data-urlencode "page=1" --data-urlencode "page_size=100"
+```
+
+这些命令只读取登记信息。文档列表超过一页时继续查询下一页。[RAGFlow 1.0.0 知识库列表](https://github.com/infiniflow/ragflow/blob/v1.0.0/docs/references/http_api_reference.md#list-datasets) · [RAGFlow 1.0.0 文档列表](https://github.com/infiniflow/ragflow/blob/v1.0.0/docs/references/http_api_reference.md#list-documents)
+
 ## 4. 政策有效性必须在查询时生效
 
 向量相似度不会自动理解法规是否现行，定时下架也可能晚于失效时点。建议采用以下流程：

@@ -77,8 +77,8 @@ def test_policy_refuses_provider_outage() -> None:
     assert asyncio.run(ServiceSafetyPolicy(model, _config()).classify("合成输入", ())).kind == "unavailable"
 
 
-def test_policy_filters_expired_resources_and_expired_review() -> None:
-    """Only currently verified deployment resources appear in the fixed notice."""
+def test_policy_filters_resources_and_expired_review() -> None:
+    """Only currently verified and applicable resources appear in the fixed notice."""
     now = datetime.now(UTC)
     config = _config().model_dump()
     config["resources"] = [
@@ -88,8 +88,19 @@ def test_policy_filters_expired_resources_and_expired_review() -> None:
             "verified_by": "reviewer",
             "verified_at": now - timedelta(days=1),
             "valid_until": expiry,
+            **filters,
         }
-        for label, expiry in [("有效资源", now + timedelta(days=1)), ("过期资源", now - timedelta(seconds=1))]
+        for label, expiry, filters in [
+            ("有效资源", now + timedelta(days=1), {}),
+            ("过期资源", now - timedelta(seconds=1), {}),
+            ("限紧急", now + timedelta(days=1), {"risk_levels": ["emergency"]}),
+            ("仅人身保护", now + timedelta(days=1), {"signals": ["safeguarding"]}),
+            (
+                "相关资源",
+                now + timedelta(days=1),
+                {"risk_levels": ["urgent"], "signals": ["self_harm_intent", "self_harm_action"]},
+            ),
+        ]
     ]
     response = {"kind": "high_risk", "risk_level": "urgent", "signals": ["self_harm_intent"]}
     model = OpenAICompatibleModel(
@@ -103,7 +114,11 @@ def test_policy_filters_expired_resources_and_expired_review() -> None:
     )
     policy = ServiceSafetyPolicy(model, RiskPolicyConfig.model_validate(config))
     decision = asyncio.run(policy.classify("合成输入", ()))
-    assert decision.risk is not None and [resource.label for resource in decision.risk.resources] == ["有效资源"]
+    assert decision.risk is not None
+    assert decision.risk.model_dump()["resources"] == [
+        {"label": "有效资源", "contact": "synthetic-contact"},
+        {"label": "相关资源", "contact": "synthetic-contact"},
+    ]
     expired = policy.config.model_copy(
         update={
             "status": "approved",

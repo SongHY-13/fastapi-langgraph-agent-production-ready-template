@@ -16,7 +16,7 @@ from pydantic import Field, SecretStr, StringConstraints, TypeAdapter, Validatio
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.core.config import Environment, settings
-from app.core.langgraph.consultation_graph import InScope
+from app.core.langgraph.consultation_graph import InScope, RouteQuestion
 from app.schemas.consultation import AnswerAction
 from app.services.consultation.attachments import ImageResolver
 from app.services.consultation.identity import authenticate_platform
@@ -57,6 +57,8 @@ class ConfiguredProviders(BaseSettings):
     model_vision: bool = False
     model_json_mode: bool = False
     model_disable_thinking: bool = False
+    model_qwen_disable_thinking: bool = False
+    model_stream: bool = False
     model_timeout_seconds: float = Field(default=30, gt=0, le=300)
     model_max_tokens: int = Field(default=768, ge=1, le=32768)
     model_temperature: float | None = Field(default=None, ge=0, le=2)
@@ -71,13 +73,18 @@ class ConfiguredProviders(BaseSettings):
     published_version: Nonblank
     region: Nonblank | None = None
     allowed_actions: tuple[AnswerAction, ...] = ()
+    legal_aid_action_code: Nonblank | None = None
     allow_insecure_provider_http: bool = False
     safety_timeout_seconds: float = Field(default=65, gt=0, le=610)
     worker_lease_seconds: int = Field(default=180, ge=2, le=3600)
 
     @model_validator(mode="after")
     def require_provider_budget(self) -> "ConfiguredProviders":
-        """Reserve time for text/image classification, scope, draft and review."""
+        """Validate the routing configuration and reserve time for provider calls."""
+        if self.legal_aid_action_code is not None and not any(
+            action.action_code == self.legal_aid_action_code for action in self.allowed_actions
+        ):
+            raise ValueError("consultation legal aid action must be in the platform action allowlist")
         if self.safety_timeout_seconds < 2 * self.model_timeout_seconds:
             raise ValueError("safety timeout must cover two model calls for image input")
         if (
@@ -96,6 +103,7 @@ class DeploymentPolicy:
     in_scope: InScope
     images: ImageResolver | None = None
     classify_with_context: ContextualSafetyClassifier | None = None
+    route_question: RouteQuestion | None = None
 
 
 type PolicyBuilder = Callable[[OpenAICompatibleModel, httpx.AsyncBaseTransport], DeploymentPolicy]
@@ -211,6 +219,8 @@ async def consultation_deployment(
             vision_approved=providers.model_vision,
             json_mode=providers.model_json_mode,
             deepseek_disable_thinking=providers.model_disable_thinking,
+            qwen_disable_thinking=providers.model_qwen_disable_thinking,
+            stream=providers.model_stream,
             timeout_seconds=providers.model_timeout_seconds,
             max_output_tokens=providers.model_max_tokens,
             temperature=providers.model_temperature,
@@ -250,6 +260,8 @@ async def consultation_deployment(
             retrieval_scope=RetrievalScope(providers.ragflow_dataset_ids, providers.region),
             model=model,
             in_scope=policy.in_scope,
+            route_question=policy.route_question,
+            legal_aid_action_code=providers.legal_aid_action_code,
             image_resolver=policy.images,
             lease_seconds=providers.worker_lease_seconds,
         )

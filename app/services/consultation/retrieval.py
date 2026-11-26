@@ -156,7 +156,7 @@ class RAGFlow:
 
     async def __call__(self, scoped: ScopedInput, scope: RetrievalScope) -> tuple[Evidence, ...]:
         """Return workflow-compatible evidence tuple."""
-        result = await self.retrieve(scoped.text, scope)
+        result = await self.retrieve(scoped.retrieval_query or scoped.text, scope)
         if result.status == "unavailable":
             raise ProviderUnavailable
         return result.evidence

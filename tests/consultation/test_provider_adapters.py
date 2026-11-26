@@ -133,7 +133,7 @@ def test_model_draft_and_review_use_only_approved_actions(action_code: str) -> N
         payload = json.loads(request.content)
         instruction = payload["messages"][0]["content"]
         user_data = json.loads(payload["messages"][1]["content"])
-        if "evidence" in user_data:
+        if "allowed_action_codes" in user_data:
             assert "中文" in instruction and "source_ids" in instruction
             assert user_data["allowed_action_codes"] == ["booking"]
             assert user_data["history"] == [["先前的问题", "先前的回答"]]
@@ -142,6 +142,7 @@ def test_model_draft_and_review_use_only_approved_actions(action_code: str) -> N
                 "source_ids": ["source"],
                 "action_codes": [action_code],
                 "followups": [followup],
+                "medical": False,
             }
         else:
             assert "审核" in instruction and "approved" in instruction
@@ -156,8 +157,8 @@ def test_model_draft_and_review_use_only_approved_actions(action_code: str) -> N
         provider = OpenAICompatibleModel(
             httpx.MockTransport(respond), "http://localhost:8000/v1", "test-model", allowed_actions=(action,)
         )
-        scoped = ScopedInput("如何预约？", (), (("先前的问题", "先前的回答"),))
         evidence = (Evidence(source, "流程正文"),)
+        scoped = ScopedInput("如何预约？", (), (("先前的问题", "先前的回答"),), evidence=evidence)
         if action_code == "forged":
             with pytest.raises(ProviderUnavailable):
                 await provider.draft(scoped, evidence)
@@ -176,6 +177,95 @@ def test_model_draft_and_review_use_only_approved_actions(action_code: str) -> N
         )
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("citation", ["a", "oversized"])
+def test_model_draft_uses_ranked_passages_within_budget(citation: str) -> None:
+    """Keep both ranked passages for one source and reject sources outside the evidence budget."""
+    source_a = AnswerSource.model_validate({"source_id": "a", "title": "A", "source_url": "https://example.test/a"})
+    source_b = AnswerSource.model_validate({"source_id": "b", "title": "B", "source_url": "https://example.test/b"})
+    oversized = AnswerSource.model_validate(
+        {"source_id": "oversized", "title": "oversized", "source_url": "https://example.test/oversized"}
+    )
+    evidence = (
+        Evidence(source_a, "First"),
+        Evidence(source_b, "Second"),
+        Evidence(source_a, "Third"),
+        Evidence(source_a, "First"),
+        Evidence(oversized, "x" * 6001),
+    )
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        data = json.loads(json.loads(request.content)["messages"][1]["content"])
+        assert data["evidence"] == [
+            {"source_id": "a", "excerpt": "First"},
+            {"source_id": "b", "excerpt": "Second"},
+            {"source_id": "a", "excerpt": "Third"},
+        ]
+        result = {"text": "答复", "source_ids": [citation], "action_codes": [], "followups": [], "medical": True}
+        return httpx.Response(
+            200, json={"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(result)}}]}
+        )
+
+    provider = OpenAICompatibleModel(httpx.MockTransport(respond), "http://localhost:8000/v1", "test-model")
+    scoped = ScopedInput("需要了解哪些康复知识？", ())
+    if citation == "oversized":
+        with pytest.raises(ProviderUnavailable):
+            asyncio.run(provider.draft(scoped, evidence))
+        return
+    candidate = asyncio.run(provider.draft(scoped, evidence))
+    assert candidate.source_ids == ("a",)
+    assert candidate.medical is True
+
+
+@pytest.mark.parametrize("medical", [None, "true", 1])
+def test_model_draft_rejects_nonboolean_medical_flag(medical: object) -> None:
+    """Require an explicit JSON boolean for the medical disclaimer signal."""
+    source = AnswerSource.model_validate({"source_id": "a", "title": "A", "source_url": "https://example.test/a"})
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        result = {"text": "答复", "source_ids": ["a"], "action_codes": [], "followups": [], "medical": medical}
+        return httpx.Response(
+            200, json={"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(result)}}]}
+        )
+
+    provider = OpenAICompatibleModel(httpx.MockTransport(respond), "http://localhost:8000/v1", "test-model")
+    with pytest.raises(ProviderUnavailable):
+        asyncio.run(provider.draft(ScopedInput("如何预约？", ()), (Evidence(source, "正文"),)))
+
+
+def test_model_review_uses_only_retained_cited_evidence_and_resolved_query() -> None:
+    """Ground the output review in the same excerpts available when drafting."""
+    source_a = AnswerSource.model_validate({"source_id": "a", "title": "A", "source_url": "https://example.test/a"})
+    source_b = AnswerSource.model_validate({"source_id": "b", "title": "B", "source_url": "https://example.test/b"})
+    uncited_excerpt = "x" * 5990
+    scoped = ScopedInput(
+        "要什么材料？",
+        (),
+        retrieval_query="入所申请材料",
+        evidence=(
+            Evidence(source_a, "材料列表"),
+            Evidence(source_b, uncited_excerpt),
+            Evidence(source_a, "不应因审核过滤其他来源而补进这段"),
+        ),
+    )
+    requests: list[object] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        data = json.loads(json.loads(request.content)["messages"][1]["content"])
+        requests.append(data)
+        assert data["question"] == "要什么材料？"
+        assert data["retrieval_query"] == "入所申请材料"
+        assert data["evidence"] == [{"source_id": "a", "excerpt": "材料列表"}]
+        return httpx.Response(
+            200, json={"choices": [{"finish_reason": "stop", "message": {"content": '{"approved":true}'}}]}
+        )
+
+    provider = OpenAICompatibleModel(httpx.MockTransport(respond), "http://localhost:8000/v1", "test-model")
+    answer = Answer(answer_id="answer", text="请携带材料。", sources=[source_a], actions=[], followups=[])
+    assert asyncio.run(provider.review(scoped, answer))
+    assert not asyncio.run(provider.review(ScopedInput("缺少证据", ()), answer))
+    assert len(requests) == 1
 
 
 @pytest.mark.parametrize(

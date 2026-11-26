@@ -29,6 +29,8 @@ type RiskSignal = Literal[
     "uncertain_immediate_safety",
 ]
 
+type EscalationLevel = Literal["urgent", "emergency"]
+
 
 class PolicyModel(BaseModel):
     """Keep deployment validation strict and private input out of errors."""
@@ -61,6 +63,8 @@ class VerifiedResource(PolicyModel):
     verified_by: str = Field(min_length=1)
     verified_at: AwareDatetime
     valid_until: AwareDatetime
+    risk_levels: frozenset[EscalationLevel] = Field(default=frozenset({"urgent", "emergency"}), min_length=1)
+    signals: frozenset[RiskSignal] = frozenset()
 
 
 class RiskPolicyConfig(PolicyModel):
@@ -111,21 +115,24 @@ class ServiceSafetyPolicy:
         self, text: str, images: tuple[ValidatedImage, ...], history: tuple[str, ...]
     ) -> SafetyDecision:
         """Apply escalation floors and select fixed, currently reviewed notices."""
-        now = datetime.now(UTC)
-        if not self.config.is_current(now):
+        if not self.config.is_current(datetime.now(UTC)):
             return SafetyDecision("unavailable")
         try:
             assessment = RiskAssessment.model_validate(await self.model.assess_safety(text, images, history=history))
         except (ProviderUnavailable, ValidationError):
             logger.warning("consultation_safety_assessment_unavailable", policy_version=self.config.version)
             return SafetyDecision("unavailable")
-        now = datetime.now(UTC)
+        return self.decision_for(assessment, datetime.now(UTC))
+
+    def decision_for(self, assessment: RiskAssessment, now: datetime) -> SafetyDecision:
+        """Apply the current policy to a validated assessment."""
         if not self.config.is_current(now):
             return SafetyDecision("unavailable")
         level = assessment.risk_level
-        if {"self_harm_action", "overdose_signs", "severe_withdrawal"}.intersection(assessment.signals):
+        signals = frozenset(assessment.signals)
+        if {"self_harm_action", "overdose_signs", "severe_withdrawal"}.intersection(signals):
             level = "emergency"
-        elif {"self_harm_intent", "violence_intent", "uncertain_immediate_safety"}.intersection(assessment.signals):
+        elif {"self_harm_intent", "violence_intent", "uncertain_immediate_safety"}.intersection(signals):
             level = "emergency" if level == "emergency" else "urgent"
         if level not in {"urgent", "emergency"}:
             return SafetyDecision(assessment.kind)
@@ -133,6 +140,8 @@ class ServiceSafetyPolicy:
             RiskResource(label=resource.label, contact=resource.contact)
             for resource in self.config.resources
             if resource.verified_at <= now < resource.valid_until
+            and level in resource.risk_levels
+            and (not resource.signals or not resource.signals.isdisjoint(signals))
         ]
         message = self.config.emergency_message if level == "emergency" else self.config.urgent_message
         logger.info(
@@ -165,4 +174,9 @@ def build_policy(model: OpenAICompatibleModel, transport: httpx.AsyncBaseTranspo
     if not config.is_current(datetime.now(UTC)):
         raise RuntimeError("consultation risk policy review is not current")
     policy = ServiceSafetyPolicy(model, config)
-    return DeploymentPolicy(policy.classify, policy.in_scope, classify_with_context=policy.classify_with_context)
+    return DeploymentPolicy(
+        policy.classify,
+        policy.in_scope,
+        classify_with_context=policy.classify_with_context,
+        route_question=model.route_question,
+    )
