@@ -52,7 +52,7 @@ cp -n config/consultation/publication-catalog.example.json config/consultation/p
 cp -n config/consultation/risk-policy.draft.json config/consultation/risk-policy.json
 # 激活客户已完成 fixture 验证的 Conda/项目环境后执行
 uv run --active --no-sync --env-file config/consultation/customer.env python -m alembic current
-uv run --active --no-sync --env-file config/consultation/customer.env python -m app.consultation_main
+CONSULTATION_MODE=configured uv run --active --no-sync --env-file config/consultation/customer.env python -m app.consultation_main
 ```
 
 `--active` 优先使用已激活环境，`--no-sync` 复用其中的依赖。环境中已导出的同名变量优先于 env 文件，现场切换 fixture/configured 时应核对它们。数据库如尚未达到本仓库迁移版本，按已有迁移流程处理。客户服务器的数据库凭据、模型 key 和资料目录通过受控渠道填写。
@@ -62,6 +62,22 @@ uv run --active --no-sync --env-file config/consultation/customer.env python -m 
 延迟预算采用 `CONSULTATION_MODEL_TIMEOUT_SECONDS=30`、`CONSULTATION_SAFETY_TIMEOUT_SECONDS=65`、`CONSULTATION_RAGFLOW_TIMEOUT_SECONDS=10`、`CONSULTATION_WORKER_LEASE_SECONDS=180`。启动检查要求安全评估预算至少覆盖两次模型调用，worker 租约严格大于 `安全评估预算 + 3 × 单次模型超时 + 检索超时 + 6 秒`。现场实测耗时后一起调整这些预算，重排耗时包含在检索预算内。生成调用在服务端执行，SSE 按现有协议交付事件。
 
 样例关闭 Langfuse 以便先填写连接信息。客户确认追踪数据边界并配置其自己的 `LANGFUSE_HOST`、公钥和密钥后，开启 `LANGFUSE_TRACING_ENABLED=true`，验收输入评估、范围判断、起草和输出审核的模型追踪。
+
+## 正式文字咨询冒烟
+
+启动前检查 `CONSULTATION_MODE=configured`、Qwen 端点、RAGFlow API key、实际数据集 ID、重排注册 ID 和已发布目录。目录至少应包含与本次冒烟问题对应的有效资料。保留样例中的草稿或占位 ID 会导致受控检索无法获取正式证据。客户已有 fixture 进程时，由部署人员按当前进程管理方式切换启动命令。
+
+若平台提供法律援助入口，在 `CONSULTATION_ALLOWED_ACTIONS` 中登记该动作，再将同一编码填入 `CONSULTATION_LEGAL_AID_ACTION_CODE`。缺省时个案仍返回文字引导。配置了编码但未加入白名单时，应用会在启动校验中报错。
+
+请用已联调的平台身份发送以下文字请求，验证任务查询和 SSE 返回一致。两轮追问使用同一会话和不同的 `client_message_id`。
+
+| 场景 | 检查项 |
+|---|---|
+| “我想办理” → 补充具体业务 | 第一轮先问一项缺失信息，第二轮使用澄清后的主题检索，检查来源和流程 |
+| 先明确一项业务 → “那需要哪些材料？” | 结合上一轮检索，起草和审核读取同一来源命中的多个证据片段 |
+| 问题明确、存在已发布的医学科普依据 | 回答含真实引用及固定医学提示，提示恰好出现一次 |
+| 要求对具体政策个案作确定判断 | 返回法律服务文字引导。动作字典已配置时，同时返回认可的法律援助卡片 |
+| 明确超出服务范围或目录没有适用证据 | 返回既有范围限制或无证据响应 |
 
 ## 真实语义与平台验收
 
