@@ -10,6 +10,7 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
 
+from app.core.logging import logger
 from app.schemas.consultation import (
     Advisory,
     Answer,
@@ -213,6 +214,7 @@ class ConsultationWorkflow:
                 or any(key not in sources for key in candidate.source_ids)
                 or any(action not in self._allowed_actions for action in candidate.actions)
             ):
+                logger.info("consultation_output_blocked", stage="draft", reason="unverified_candidate")
                 raise ValueError("unverified candidate")
             text = candidate.text
             if (route.medical or candidate.medical) and text.count(MEDICAL_DISCLAIMER) != 1:
@@ -225,8 +227,10 @@ class ConsultationWorkflow:
                 followups=list(candidate.followups),
             )
             if not await self._review(replace(scoped, evidence=evidence), answer):
+                logger.info("consultation_output_blocked", stage="review", reason="rejected_candidate")
                 raise ValueError("rejected candidate")
             if self._verify_citations is None or not await self._verify_citations(answer, evidence):
+                logger.info("consultation_output_blocked", stage="citation", reason="approval_expired")
                 raise ValueError("citation approval expired")
         except Exception:
             result.answer = self._message("暂无法提供经核实的答复。")

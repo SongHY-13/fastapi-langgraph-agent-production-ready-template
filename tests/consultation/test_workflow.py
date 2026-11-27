@@ -52,8 +52,8 @@ def test_text_risk_bypasses_image_loading() -> None:
 @pytest.mark.parametrize(
     "mode", ["accepted", "blocked", "human_requested", "unavailable", "retrieval", "rejected", "revoked", "image_only"]
 )
-def test_reviewed_wire_payload(mode: str) -> None:
-    """Expose only the reviewed v0.4 display payload."""
+def test_reviewed_wire_payload(mode: str, caplog: pytest.LogCaptureFixture) -> None:
+    """Expose only the reviewed v0.4 display payload and log the blocking stage."""
 
     async def classify(text: str, images: tuple[ValidatedImage, ...]) -> SafetyDecision:
         if mode == "blocked":
@@ -102,6 +102,11 @@ def test_reviewed_wire_payload(mode: str) -> None:
         assert "https://example.test" in serialized
     else:
         assert "candidate" not in serialized and "https://example.test" not in serialized
+    review_blocks = [record for record in caplog.records if "consultation_output_blocked" in record.getMessage()]
+    if mode == "rejected":
+        assert review_blocks and "review" in review_blocks[0].getMessage()
+    else:
+        assert not review_blocks
     if mode == "human_requested":
         assert result.answer is None and result.advisory and result.advisory.reason == "user_requested"
     if mode in {"unavailable", "retrieval"}:
