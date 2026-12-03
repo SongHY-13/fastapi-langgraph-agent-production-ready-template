@@ -3,7 +3,7 @@
 import asyncio
 from collections.abc import AsyncIterator, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from importlib import import_module
 from pathlib import Path
 from typing import Annotated, Literal, cast
@@ -17,7 +17,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.core.config import Environment, settings
 from app.core.langgraph.consultation_graph import InScope, RouteQuestion
-from app.schemas.consultation import AnswerAction
+from app.schemas.consultation import AnswerAction, Scene
 from app.services.consultation.attachments import ImageResolver
 from app.services.consultation.identity import authenticate_platform
 from app.services.consultation.integration_fixture import build_integration_fixture
@@ -26,7 +26,7 @@ from app.services.consultation.openai_compatible import OpenAICompatibleModel
 from app.services.consultation.repository import ConsultationRepository
 from app.services.consultation.retrieval import ApprovedDocument, RAGFlow, RetrievalScope
 from app.services.consultation.runtime import ConsultationComponents, compose_consultation
-from app.services.consultation.safety import ContextualSafetyClassifier, SafetyClassifier, SafetyGate
+from app.services.consultation.safety import ContextualSafetyClassifier, SafetyClassifier, SafetyGate, SceneSafetyClassifier
 
 
 type Nonblank = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
@@ -41,6 +41,7 @@ class ConsultationDeploymentSettings(BaseSettings):
     host: Nonblank = "127.0.0.1"
     port: int = Field(default=8000, ge=1, le=65535)
     trusted_platform_cidrs: tuple[PlatformNetwork, ...] = Field(default=LOOPBACK_NETWORKS, min_length=1)
+    worker_concurrency: int = Field(default=1, ge=1)
 
 
 class ConfiguredProviders(BaseSettings):
@@ -61,6 +62,12 @@ class ConfiguredProviders(BaseSettings):
     model_stream: bool = False
     model_timeout_seconds: float = Field(default=30, gt=0, le=300)
     model_max_tokens: int = Field(default=768, ge=1, le=32768)
+    safety_max_output_tokens: int | None = Field(default=None, ge=1, le=32768)
+    route_max_output_tokens: int | None = Field(default=None, ge=1, le=32768)
+    draft_max_output_tokens: int | None = Field(default=None, ge=1, le=32768)
+    review_max_output_tokens: int | None = Field(default=None, ge=1, le=32768)
+    slow_stage_seconds: float = Field(default=5.0, gt=0, allow_inf_nan=False)
+    reuse_text_safety: bool = True
     model_temperature: float | None = Field(default=None, ge=0, le=2)
     model_top_p: float | None = Field(default=None, ge=0, le=1)
     model_token_limit_field: Literal["max_tokens", "max_completion_tokens"] = "max_tokens"
@@ -73,6 +80,7 @@ class ConfiguredProviders(BaseSettings):
     published_version: Nonblank
     region: Nonblank | None = None
     allowed_actions: tuple[AnswerAction, ...] = ()
+    scene_actions: dict[Scene, tuple[AnswerAction, ...]] = Field(default_factory=dict)
     legal_aid_action_code: Nonblank | None = None
     allow_insecure_provider_http: bool = False
     safety_timeout_seconds: float = Field(default=65, gt=0, le=610)
@@ -104,6 +112,9 @@ class DeploymentPolicy:
     images: ImageResolver | None = None
     classify_with_context: ContextualSafetyClassifier | None = None
     route_question: RouteQuestion | None = None
+    revision: Callable[[], str | None] | None = None
+    classify_for_scene: SceneSafetyClassifier | None = None
+    support_principles: dict[Scene, str] = field(default_factory=dict)
 
 
 type PolicyBuilder = Callable[[OpenAICompatibleModel, httpx.AsyncBaseTransport], DeploymentPolicy]
@@ -137,8 +148,9 @@ async def _check_schema(dsn: str) -> None:
         async with asyncio.timeout(5), await AsyncConnection.connect(dsn) as connection:
             await connection.execute(
                 """SELECT g.lease_token, g.replay_floor, g.is_current, g.regeneration_target,
-                          g.turn_outcome, t.created_at, s.id
-                   FROM consultation_generations g, consultation_turns t, consultation_subscriptions s LIMIT 0"""
+                          g.turn_outcome, t.created_at, t.admission_safety, s.id, sessions.scene
+                   FROM consultation_generations g, consultation_turns t, consultation_subscriptions s,
+                        consultation_sessions sessions LIMIT 0"""
             )
     except (Error, TimeoutError):
         raise RuntimeError("consultation database unavailable or unmigrated; run alembic upgrade head") from None
@@ -169,24 +181,24 @@ async def consultation_deployment(
     await _check_schema(dsn)
     repository = ConsultationRepository(dsn)
     if providers is None:
-        yield build_integration_fixture(repository), ("integration-platform", "integration-tenant")
+        yield replace(build_integration_fixture(repository), worker_concurrency=deployment.worker_concurrency), (
+            "integration-platform", "integration-tenant"
+        )
         return
 
-    catalog_path = providers.catalog_path.resolve()
+    catalog_path = providers.catalog_path.absolute()
 
     async def load_catalog() -> tuple[ApprovedDocument, ...]:
         try:
             documents = _CATALOG.validate_json(await asyncio.to_thread(catalog_path.read_bytes))
         except (OSError, ValidationError):
             raise RuntimeError("consultation publication catalog is unreadable or invalid") from None
-        if any(
-            date is not None and date.utcoffset() is None
-            for doc in documents
-            for date in (doc.effective_from, doc.effective_until)
-        ):
-            raise RuntimeError("consultation publication catalog requires timezone-aware dates")
         if any(doc.status == "published" and doc.source.effective_status != "effective" for doc in documents):
             raise RuntimeError("published consultation sources require effective_status=effective")
+        sources = {(doc.published_version, doc.source.source_id) for doc in documents}
+        bindings = {(doc.published_version, doc.dataset_id, doc.document_id) for doc in documents}
+        if len(sources) != len(documents) or len(bindings) != len(documents):
+            raise RuntimeError("consultation publication catalog has duplicate sources or document bindings in one release")
         return documents
 
     await load_catalog()
@@ -223,6 +235,11 @@ async def consultation_deployment(
             stream=providers.model_stream,
             timeout_seconds=providers.model_timeout_seconds,
             max_output_tokens=providers.model_max_tokens,
+            safety_max_output_tokens=providers.safety_max_output_tokens,
+            route_max_output_tokens=providers.route_max_output_tokens,
+            draft_max_output_tokens=providers.draft_max_output_tokens,
+            review_max_output_tokens=providers.review_max_output_tokens,
+            scene_actions=providers.scene_actions,
             temperature=providers.model_temperature,
             top_p=providers.model_top_p,
             trace_client=trace_client,
@@ -255,6 +272,8 @@ async def consultation_deployment(
                 policy.classify,
                 timeout_seconds=providers.safety_timeout_seconds,
                 contextual_classifier=policy.classify_with_context,
+                classify_for_scene=policy.classify_for_scene,
+                revision=policy.revision if providers.reuse_text_safety else None,
             ),
             ragflow=ragflow,
             retrieval_scope=RetrievalScope(providers.ragflow_dataset_ids, providers.region),
@@ -264,5 +283,8 @@ async def consultation_deployment(
             legal_aid_action_code=providers.legal_aid_action_code,
             image_resolver=policy.images,
             lease_seconds=providers.worker_lease_seconds,
+            worker_concurrency=deployment.worker_concurrency,
+            slow_stage_seconds=providers.slow_stage_seconds,
+            support_principles=policy.support_principles,
         )
         yield components, (providers.caller_id, providers.tenant_id)

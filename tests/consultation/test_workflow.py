@@ -15,9 +15,10 @@ from app.core.langgraph.consultation_graph import (
     ScopedInput,
 )
 from app.schemas.consultation import Answer, AnswerAction, AnswerSource, ImageAttachment, RiskNotice
+from app.services.consultation.diagnostics import Diagnostics, diagnostic_scope
 from app.services.consultation.identity import PlatformPrincipal
 from app.services.consultation.repository import GenerationLease
-from app.services.consultation.safety import ConsultationTurn, SafetyDecision, SafetyGate, ValidatedImage
+from app.services.consultation.safety import AdmissionSafety, ConsultationTurn, SafetyDecision, SafetyGate, ValidatedImage
 
 
 def test_absent_safety_provider_fails_closed() -> None:
@@ -52,7 +53,7 @@ def test_text_risk_bypasses_image_loading() -> None:
 @pytest.mark.parametrize(
     "mode", ["accepted", "blocked", "human_requested", "unavailable", "retrieval", "rejected", "revoked", "image_only"]
 )
-def test_reviewed_wire_payload(mode: str, caplog: pytest.LogCaptureFixture) -> None:
+def test_reviewed_wire_payload(mode: str) -> None:
     """Expose only the reviewed v0.4 display payload and log the blocking stage."""
 
     async def classify(text: str, images: tuple[ValidatedImage, ...]) -> SafetyDecision:
@@ -95,18 +96,17 @@ def test_reviewed_wire_payload(mode: str, caplog: pytest.LogCaptureFixture) -> N
         if mode == "image_only"
         else ConsultationTurn("request", "question")
     )
-    result = asyncio.run(flow.run_consultation(turn))
+    diagnostics = Diagnostics("request", 30)
+    with diagnostic_scope(diagnostics):
+        result = asyncio.run(flow.run_consultation(turn))
     serialized = result.model_dump_json()
     if mode == "accepted":
         assert result.answer and result.answer.text == "candidate text"
         assert "https://example.test" in serialized
     else:
         assert "candidate" not in serialized and "https://example.test" not in serialized
-    review_blocks = [record for record in caplog.records if "consultation_output_blocked" in record.getMessage()]
     if mode == "rejected":
-        assert review_blocks and "review" in review_blocks[0].getMessage()
-    else:
-        assert not review_blocks
+        assert (diagnostics.reason_stage, diagnostics.reason) == ("review", "review_rejected")
     if mode == "human_requested":
         assert result.answer is None and result.advisory and result.advisory.reason == "user_requested"
     if mode in {"unavailable", "retrieval"}:
@@ -228,3 +228,69 @@ def test_resolved_query_and_medical_notice_reach_review_before_delivery() -> Non
     )
     result = asyncio.run(workflow.run_consultation(ConsultationTurn("request", "这个怎么办")))
     assert result.answer and result.answer.text.endswith(disclaimer)
+
+
+@pytest.mark.parametrize("scene", ["home_psych", "youth_psych"])
+def test_support_receives_scene_principles_and_skips_retrieval(scene: Literal["home_psych", "youth_psych"]) -> None:
+    """Review a supportive response using the principles approved for this entry."""
+    calls: list[str] = []
+
+    async def classify(text: str, images: tuple[ValidatedImage, ...]) -> SafetyDecision:
+        calls.append("safety")
+        return SafetyDecision("normal", service_level="concern")
+
+    async def route(scoped: ScopedInput) -> ConsultationRoute:
+        calls.append("route")
+        assert scoped.scene == scene
+        return ConsultationRoute("support", emotion="stress")
+
+    async def draft(scoped: ScopedInput, evidence: tuple[Evidence, ...]) -> Candidate:
+        calls.append("draft")
+        assert not evidence and scoped.support_principles == "合成沟通原则"
+        return Candidate("听起来这段时间你的压力很大。", ())
+
+    async def review(scoped: ScopedInput, answer: Answer) -> bool:
+        calls.append("review")
+        assert not answer.sources and scoped.support_only
+        return True
+
+    async def unused(*args: object) -> Never:
+        raise AssertionError("support must bypass retrieval and citation services")
+
+    workflow = ConsultationWorkflow(
+        SafetyGate(classify), unused, draft, review, unused, route_question=route,
+        support_principles={scene: "合成沟通原则"},
+    )
+    result = asyncio.run(workflow.run_consultation(ConsultationTurn("request", "我好累", scene=scene)))
+    assert calls == ["safety", "route", "draft", "review"]
+    assert result.answer and result.answer.psychology
+    assert result.answer.psychology.model_dump() == {
+        "intent": "support", "emotion": "stress", "service_level": "concern", "recommended_codes": [],
+    }
+
+
+@pytest.mark.parametrize("revision,expected_calls", [("current", 0), ("old", 1)])
+@pytest.mark.parametrize("kind", ["blocked", "human_requested"])
+def test_lease_reuse_preserves_nonordinary_dispositions(
+    revision: str, expected_calls: int, kind: Literal["blocked", "human_requested"],
+) -> None:
+    """Keep a refusal or handoff when reusing or refreshing an admission decision."""
+    calls = 0
+
+    async def classify(text: str, images: tuple[ValidatedImage, ...]) -> SafetyDecision:
+        nonlocal calls
+        calls += 1
+        return SafetyDecision(kind)
+
+    async def unused(*args: object) -> Never:
+        raise AssertionError("terminal safety dispositions must bypass routing")
+
+    workflow = ConsultationWorkflow(SafetyGate(classify, revision=lambda: "current"), unused, unused, unused, unused)
+    lease = GenerationLease(
+        "g", "s", "t", PlatformPrincipal("p", "t", "u"), "text", "text", [], "token", 1,
+        admission_safety=AdmissionSafety(revision=revision, context_hash=AdmissionSafety.context_id("text", (), "general"), kind=kind),
+    )
+    result = asyncio.run(workflow.run_lease(lease))
+    assert calls == expected_calls
+    assert (result.advisory is not None) == (kind == "human_requested")
+    assert (result.answer is not None) == (kind == "blocked")

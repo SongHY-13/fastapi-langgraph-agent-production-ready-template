@@ -32,6 +32,16 @@ settings.LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 # Context variables for storing request-specific data
 _request_context: ContextVar[Optional[Dict[str, Any]]] = ContextVar("request_context", default=None)
+_CONSULTATION_DIAGNOSTICS = frozenset(
+    {
+        "consultation_admission_finished",
+        "consultation_generation_claimed",
+        "consultation_generation_finished",
+        "consultation_stage_slow",
+        "consultation_stage_finished",
+        "consultation_unexpected_error",
+    }
+)
 
 
 def bind_context(**kwargs: Any) -> None:
@@ -71,6 +81,8 @@ def add_context_to_event_dict(logger: Any, method_name: str, event_dict: Dict[st
     Returns:
         Dict[str, Any]: Modified event dictionary with context variables
     """
+    if event_dict.get("event") in _CONSULTATION_DIAGNOSTICS:
+        return event_dict
     context = get_context()
     if context:
         event_dict.update(context)
@@ -88,6 +100,8 @@ def add_request_id_to_event_dict(logger: Any, method_name: str, event_dict: Dict
     Returns:
         Dict[str, Any]: Modified event dictionary with request_id
     """
+    if event_dict.get("event") in _CONSULTATION_DIAGNOSTICS:
+        return event_dict
     request_id = correlation_id.get()
     if request_id:
         event_dict["request_id"] = request_id

@@ -2,18 +2,20 @@
 
 import asyncio
 import json
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from fastapi import FastAPI
 from pydantic import ValidationError
 
 from app.consultation_main import create_app
 from app.core.config import Environment, settings
 from app.core.langgraph.consultation_graph import ScopedInput
 from app.schemas.consultation import GenerationCreate, RiskNotice
-from app.services.consultation import deployment
+from app.services.consultation import deployment, runtime
 from app.services.consultation.deployment import (
     ConsultationDeploymentSettings,
     DeploymentPolicy,
@@ -21,6 +23,7 @@ from app.services.consultation.deployment import (
     consultation_deployment,
 )
 from app.services.consultation.identity import PlatformPrincipal
+from app.services.consultation.integration_fixture import build_integration_fixture
 from app.services.consultation.openai_compatible import OpenAICompatibleModel
 from app.services.consultation.prompts import (
     DRAFT_PROMPT,
@@ -29,7 +32,7 @@ from app.services.consultation.prompts import (
     ROUTING_PROMPT,
     SAFETY_ASSESSMENT_PROMPT,
 )
-from app.services.consultation.repository import GenerationLease
+from app.services.consultation.repository import ConsultationRepository, GenerationLease
 from app.services.consultation.safety import ConsultationTurn, SafetyDecision, ValidatedImage
 
 
@@ -40,6 +43,41 @@ async def _classify(text: str, images: tuple[ValidatedImage, ...]) -> SafetyDeci
 
 async def _in_scope(scoped: ScopedInput) -> bool:
     return bool(scoped.text)
+
+
+def test_worker_pool_starts_both_consumers_and_awaits_shutdown(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each slot can enter a claim while another is busy; shutdown joins both."""
+
+    async def exercise() -> None:
+        components = replace(build_integration_fixture(ConsultationRepository("unused")), worker_concurrency=2)
+        both_claimed = asyncio.Event()
+        entered = 0
+        exited = 0
+
+        async def hold_claim(*args: object, **kwargs: object) -> bool:
+            nonlocal entered, exited
+            entered += 1
+            if entered == 2:
+                both_claimed.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                exited += 1
+            return True
+
+        async def factory() -> runtime.ConsultationComponents:
+            return components
+
+        monkeypatch.setattr(runtime, "run_one", hold_claim)
+        app = FastAPI()
+        await runtime.start_consultation(app, factory)
+        try:
+            await asyncio.wait_for(both_claimed.wait(), timeout=2)
+        finally:
+            await runtime.stop_consultation(app)
+        assert exited == entered == 2
+
+    asyncio.run(exercise())
 
 
 def build_policy(model: OpenAICompatibleModel, transport: httpx.AsyncBaseTransport) -> DeploymentPolicy:
@@ -142,8 +180,9 @@ def test_configured_mode_uses_deployment_policy(monkeypatch: pytest.MonkeyPatch,
     asyncio.run(start())
 
 
+@pytest.mark.parametrize("update", ["none", "duplicate_source", "duplicate_document", "replace_link"])
 def test_configured_mode_runs_built_in_text_routes_and_grounded_review(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, update: str
 ) -> None:
     """Exercise the production wiring, including the real provider request and response contracts."""
     catalog = tmp_path / "catalog.json"
@@ -169,6 +208,16 @@ def test_configured_mode_runs_built_in_text_routes_and_grounded_review(
         ),
         encoding="utf-8",
     )
+    records = json.loads(catalog.read_text(encoding="utf-8"))
+    records.append({**records[0], "published_version": "older"})
+    catalog.write_text(json.dumps(records), encoding="utf-8")
+    configured_path = catalog
+    if update == "replace_link":
+        configured_path = tmp_path / "active.json"
+        try:
+            configured_path.symlink_to(catalog)
+        except OSError as exc:
+            pytest.skip(f"symlinks unavailable: {exc}")
     for name, value in {
         "CALLER_ID": "platform",
         "TENANT_ID": "tenant",
@@ -181,7 +230,7 @@ def test_configured_mode_runs_built_in_text_routes_and_grounded_review(
         "RAGFLOW_API_KEY": "synthetic-key",
         "RAGFLOW_DATASET_IDS": '["dataset"]',
         "RAGFLOW_RERANK_ID": "integration-reranker",
-        "CATALOG_PATH": str(catalog),
+        "CATALOG_PATH": str(configured_path),
         "PUBLISHED_VERSION": "release",
     }.items():
         monkeypatch.setenv(f"CONSULTATION_{name}", value)
@@ -239,6 +288,17 @@ def test_configured_mode_runs_built_in_text_routes_and_grounded_review(
             calls.append("review")
             assert [item["excerpt"] for item in supplied["evidence"]] == passages
             assert MEDICAL_DISCLAIMER in supplied["draft"]
+            if update == "duplicate_source":
+                catalog.write_text(json.dumps([*records, {**records[0], "status": "revoked"}]), encoding="utf-8")
+            elif update == "duplicate_document":
+                different_source = {**records[0]["source"], "source_id": "duplicate-binding"}
+                catalog.write_text(json.dumps([*records, {**records[0], "source": different_source}]), encoding="utf-8")
+            elif update == "replace_link":
+                revoked = tmp_path / "revoked.json"
+                revoked.write_text(json.dumps([{**records[0], "status": "revoked"}]), encoding="utf-8")
+                replacement = tmp_path / "replacement.json"
+                replacement.symlink_to(revoked)
+                replacement.replace(configured_path)
             payload = {"approved": True}
         return httpx.Response(
             200, json={"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(payload)}}]}
@@ -266,8 +326,13 @@ def test_configured_mode_runs_built_in_text_routes_and_grounded_review(
                     history=(("康复服务", "想了解哪方面？"),),
                 )
             )
-            assert result.answer and result.answer.text.count(MEDICAL_DISCLAIMER) == 1
-            assert [source.source_id for source in result.answer.sources] == ["published-source"]
+            assert result.answer is not None
+            if update == "none":
+                assert result.answer.text.count(MEDICAL_DISCLAIMER) == 1
+                assert [source.source_id for source in result.answer.sources] == ["published-source"]
+            else:
+                assert not result.answer.sources
+                assert not result.effective
 
     asyncio.run(exercise())
     assert calls == ["route", "route", "route", "retrieval", "draft", "review"]

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from uuid import uuid4
 
-from pydantic import JsonValue, TypeAdapter
+from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from psycopg import AsyncConnection, Error
 from psycopg.rows import DictRow, dict_row
@@ -24,8 +24,11 @@ from app.schemas.consultation import (
     GenerationResult,
     ImageAttachment,
     RiskNotice,
+    Scene,
 )
+from app.services.consultation.diagnostics import record_replay
 from app.services.consultation.identity import PlatformPrincipal
+from app.services.consultation.safety import AdmissionSafety, SafetyDecision
 
 
 class SubmissionPriority(StrEnum):
@@ -58,19 +61,33 @@ def fingerprint(request: GenerationCreate) -> str:
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
-async def _lock_session(conn: AsyncConnection[DictRow], principal: PlatformPrincipal, platform_session_id: str) -> str:
+@dataclass(frozen=True, slots=True, repr=False)
+class AdmissionContext:
+    """Bound scene and recent user statements observed before classification."""
+
+    scene: Scene
+    history: tuple[str, ...]
+
+
+class AdmissionContextChanged(Exception):
+    """A competing turn changed the inputs while classification was in flight."""
+
+
+async def _lock_session(
+    conn: AsyncConnection[DictRow], principal: PlatformPrincipal, platform_session_id: str, scene: Scene | None
+) -> DictRow:
     scope = (principal.caller_id, principal.tenant_id, principal.subject_id, platform_session_id)
     await conn.execute(
         """
-        INSERT INTO consultation_sessions (id, caller_id, tenant_id, subject_id, platform_session_id)
-        VALUES (%s, %s, %s, %s, %s)
+        INSERT INTO consultation_sessions (id, caller_id, tenant_id, subject_id, platform_session_id, scene)
+        VALUES (%s, %s, %s, %s, %s, %s)
         ON CONFLICT (caller_id, tenant_id, subject_id, platform_session_id) DO NOTHING
         """,
-        (uuid4().hex, *scope),
+        (uuid4().hex, *scope, scene or "general"),
     )
     cursor = await conn.execute(
         """
-        SELECT id FROM consultation_sessions
+        SELECT id, scene FROM consultation_sessions
         WHERE caller_id = %s AND tenant_id = %s AND subject_id = %s AND platform_session_id = %s
         FOR UPDATE
         """,
@@ -79,7 +96,39 @@ async def _lock_session(conn: AsyncConnection[DictRow], principal: PlatformPrinc
     row = await cursor.fetchone()
     if row is None:
         raise RuntimeError("consultation session missing after registration")
-    return row["id"]
+    if scene is not None and row["scene"] != scene:
+        raise RepositoryError("SCENE_CONFLICT")
+    return row
+
+
+async def _recent_statements(conn: AsyncConnection[DictRow], session_id: str) -> tuple[str, ...]:
+    cursor = await conn.execute(
+        """SELECT left(text, 2000) AS text FROM consultation_turns WHERE session_id = %s
+           ORDER BY created_at DESC, id DESC LIMIT 6""",
+        (session_id,),
+    )
+    return tuple(row["text"] for row in reversed(await cursor.fetchall()))
+
+
+async def _existing_submission(
+    conn: AsyncConnection[DictRow], session_id: str, request: GenerationCreate, request_id: str
+) -> GenerationAccepted | None:
+    cursor = await conn.execute(
+        """
+        SELECT g.id AS generation_id, t.id AS user_message_id, g.status, t.fingerprint
+        FROM consultation_turns t
+        JOIN consultation_generations g ON g.turn_id = t.id AND g.submission_key = 'initial'
+        WHERE t.session_id = %s AND t.client_message_id = %s
+        """,
+        (session_id, request.client_message_id),
+    )
+    existing = await cursor.fetchone()
+    if existing is None:
+        return None
+    if existing.pop("fingerprint") != fingerprint(request):
+        raise RepositoryError("IDEMPOTENCY_CONFLICT")
+    record_replay()
+    return GenerationAccepted.model_validate({**existing, "request_id": request_id})
 
 
 async def _preempt_normal(conn: AsyncConnection[DictRow], session_id: str) -> None:
@@ -124,6 +173,26 @@ class GenerationLease:
     history: tuple[tuple[str, str], ...] = ()
     regeneration_target: str | None = None
     safety_history: tuple[str, ...] = ()
+    scene: Scene = "general"
+    admission_safety: AdmissionSafety | None = None
+    request_id: str = ""
+    reclaimed: bool = False
+    task_age_ms: int = 0
+
+    def reusable_safety(self, revision: str | None) -> SafetyDecision | None:
+        """Recover only an initial text decision whose policy and exact inputs still match."""
+        snapshot = self.admission_safety
+        if (
+            not revision
+            or snapshot is None
+            or self.regeneration_target is not None
+            or self.input_type != "text"
+            or self.attachments
+            or snapshot.revision != revision
+            or snapshot.context_hash != AdmissionSafety.context_id(self.text, self.safety_history, self.scene)
+        ):
+            return None
+        return SafetyDecision(snapshot.kind, service_level=snapshot.service_level)
 
 
 _EVENT = TypeAdapter(GenerationEvent)
@@ -177,6 +246,29 @@ class ConsultationRepository:
         """Use a PostgreSQL connection string for repository transactions."""
         self._dsn = dsn
 
+    async def prepare_submission(
+        self, principal: PlatformPrincipal, session_id: str, request: GenerationCreate, request_id: str
+    ) -> GenerationAccepted | AdmissionContext:
+        """Resolve a scoped replay or read the context used outside the transaction."""
+        try:
+            async with await AsyncConnection[DictRow].connect(self._dsn, row_factory=dict_row) as conn:
+                cursor = await conn.execute(
+                    """SELECT id, scene FROM consultation_sessions WHERE caller_id = %s AND tenant_id = %s
+                       AND subject_id = %s AND platform_session_id = %s""",
+                    (principal.caller_id, principal.tenant_id, principal.subject_id, session_id),
+                )
+                session = await cursor.fetchone()
+                if session is None:
+                    return AdmissionContext(request.scene or "general", ())
+                if request.scene is not None and request.scene != session["scene"]:
+                    raise RepositoryError("SCENE_CONFLICT")
+                replay = await _existing_submission(conn, session["id"], request, request_id)
+                if replay is not None:
+                    return replay
+                return AdmissionContext(session["scene"], await _recent_statements(conn, session["id"]))
+        except Error:
+            raise RepositoryError("SERVICE_UNAVAILABLE") from None
+
     async def safety_context(self, principal: PlatformPrincipal, session_id: str) -> tuple[str, ...]:
         """Read recent user statements, including risk turns, within the verified scope."""
         try:
@@ -202,6 +294,8 @@ class ConsultationRepository:
         priority: SubmissionPriority = SubmissionPriority.NORMAL,
         risk: RiskNotice | None = None,
         request_id: str | None = None,
+        expected_context: AdmissionContext | None = None,
+        admission_safety: AdmissionSafety | None = None,
     ) -> GenerationAccepted:
         """Deduplicate admission and reserve the normal slot in one transaction."""
         if (priority == SubmissionPriority.HIGH_RISK) != (risk is not None):
@@ -209,21 +303,16 @@ class ConsultationRepository:
         request_id = request_id or uuid4().hex
         content_hash = fingerprint(request)
         async with await AsyncConnection[DictRow].connect(self._dsn, row_factory=dict_row) as conn:
-            internal_session_id = await _lock_session(conn, principal, session_id)
-            cursor = await conn.execute(
-                """
-                SELECT g.id AS generation_id, t.id AS user_message_id, g.status, t.fingerprint
-                FROM consultation_turns t
-                JOIN consultation_generations g ON g.turn_id = t.id AND g.submission_key = 'initial'
-                WHERE t.session_id = %s AND t.client_message_id = %s
-                """,
-                (internal_session_id, request.client_message_id),
-            )
-            existing = await cursor.fetchone()
+            session = await _lock_session(conn, principal, session_id, request.scene)
+            internal_session_id = session["id"]
+            existing = await _existing_submission(conn, internal_session_id, request, request_id)
             if existing is not None:
-                if existing.pop("fingerprint") != content_hash:
-                    raise RepositoryError("IDEMPOTENCY_CONFLICT")
-                return GenerationAccepted.model_validate({**existing, "request_id": request_id})
+                return existing
+            if expected_context is not None and (
+                session["scene"] != expected_context.scene
+                or await _recent_statements(conn, internal_session_id) != expected_context.history
+            ):
+                raise AdmissionContextChanged
 
             if risk is None:
                 cursor = await conn.execute(
@@ -241,8 +330,8 @@ class ConsultationRepository:
             await conn.execute(
                 """
                 INSERT INTO consultation_turns (id, session_id, client_message_id, fingerprint,
-                    input_type, text, attachments)
-                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    input_type, text, attachments, admission_safety)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     turn_id,
@@ -252,6 +341,7 @@ class ConsultationRepository:
                     request.input_type,
                     request.text,
                     Jsonb(_stable_attachments(request.attachments)),
+                    Jsonb(admission_safety.model_dump(mode="json")) if admission_safety is not None else None,
                 ),
             )
             await conn.execute(
@@ -335,6 +425,7 @@ class ConsultationRepository:
             if replay is not None:
                 if replay.pop("regeneration_target") != answer_id:
                     raise RepositoryError("IDEMPOTENCY_CONFLICT")
+                record_replay()
                 return GenerationAccepted.model_validate(
                     {**replay, "user_message_id": turn["id"], "request_id": request_id}
                 )
@@ -380,6 +471,17 @@ class ConsultationRepository:
                 raise RepositoryError("GENERATION_NOT_FOUND")
             return GenerationResult.model_validate({**row, "request_id": request_id or uuid4().hex})
 
+    async def lease_active(self, lease: GenerationLease) -> bool:
+        """Check ownership before starting the next expensive external operation."""
+        async with await AsyncConnection.connect(self._dsn) as conn:
+            cursor = await conn.execute(
+                """SELECT 1 FROM consultation_generations
+                   WHERE id = %s AND status = 'running' AND lease_token = %s
+                     AND state_version = %s AND lease_until > clock_timestamp()""",
+                (lease.generation_id, lease.token, lease.version),
+            )
+            return await cursor.fetchone() is not None
+
     async def claim(self, *, lease_seconds: int = 60) -> GenerationLease | None:
         """Claim queued or abandoned work, using the database clock."""
         if lease_seconds <= 0:
@@ -389,7 +491,7 @@ class ConsultationRepository:
             cursor = await conn.execute(
                 """
                 WITH candidate AS (
-                    SELECT id FROM consultation_generations
+                    SELECT id, status FROM consultation_generations
                     WHERE priority = 'normal' AND (
                         status = 'queued' OR (status = 'running' AND (lease_until IS NULL OR lease_until <= now()))
                     )
@@ -398,9 +500,12 @@ class ConsultationRepository:
                     UPDATE consultation_generations g SET status = 'running', lease_token = %s,
                         lease_until = now() + %s * interval '1 second', state_version = state_version + 1
                     FROM candidate WHERE g.id = candidate.id
-                    RETURNING g.id, g.session_id, g.turn_id, g.state_version, g.regeneration_target
+                    RETURNING g.id, g.session_id, g.turn_id, g.state_version, g.regeneration_target, g.request_id,
+                        (candidate.status = 'running') AS reclaimed,
+                        GREATEST(0, EXTRACT(EPOCH FROM (statement_timestamp() - g.created_at)) * 1000)::bigint AS task_age_ms
                 )
-                SELECT c.*, t.text, t.input_type, t.attachments, s.caller_id, s.tenant_id, s.subject_id
+                SELECT c.*, t.text, t.input_type, t.attachments, t.admission_safety,
+                    s.caller_id, s.tenant_id, s.subject_id, s.scene
                 FROM claimed c JOIN consultation_turns t ON t.id = c.turn_id
                 JOIN consultation_sessions s ON s.id = c.session_id
                 """,
@@ -429,6 +534,10 @@ class ConsultationRepository:
                    WHERE current_turn.id = %s ORDER BY prior.created_at DESC, prior.id DESC LIMIT 6""",
                 (row["turn_id"],),
             )
+            try:
+                snapshot = AdmissionSafety.model_validate(row["admission_safety"]) if row["admission_safety"] else None
+            except ValidationError:
+                snapshot = None
             return GenerationLease(
                 row["id"],
                 row["session_id"],
@@ -442,6 +551,11 @@ class ConsultationRepository:
                 answer_history,
                 row["regeneration_target"],
                 tuple(item["text"] for item in reversed(await safety_history.fetchall())),
+                scene=row["scene"],
+                admission_safety=snapshot,
+                request_id=row["request_id"],
+                reclaimed=row["reclaimed"],
+                task_age_ms=row["task_age_ms"],
             )
 
     async def finish(

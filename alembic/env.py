@@ -22,7 +22,7 @@ config = context.config
 
 # Set up Python logging from the ini file
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 # An explicit URL supports isolated migration verification. Offline SQL needs only the dialect.
 database_url = config.attributes.get("database_url")

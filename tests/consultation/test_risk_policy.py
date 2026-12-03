@@ -153,3 +153,32 @@ def test_safety_gate_passes_recent_user_context() -> None:
     gate = SafetyGate(contextual_classifier=contextual)
     turn = ConsultationTurn("r", "合成输入", images=(ValidatedImage("image/png", b"image"),), history=("合成历史",))
     assert asyncio.run(gate.classify_input(turn)).kind == "normal"
+
+
+def test_full_disclosure_is_scene_bound_and_near_matches_require_semantics() -> None:
+    """Apply the approved shortcut only to its full text and eligible scene."""
+    now = datetime.now(UTC)
+    config = _config().model_dump()
+    config["direct_disclosures"] = [
+        {"text": "合成当前危险", "signal": "safeguarding", "level": "urgent", "scenes": ["youth_psych"]},
+    ]
+    config["resources"] = [
+        {"label": "适龄测试资源", "contact": "fixture", "verified_by": "fixture",
+         "verified_at": now - timedelta(days=1), "valid_until": now + timedelta(days=1), "scenes": ["youth_psych"]},
+    ]
+    calls = 0
+
+    def semantic(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message":
+            {"content": json.dumps({"kind": "normal", "risk_level": "none", "signals": []})}}]})
+
+    policy = ServiceSafetyPolicy(OpenAICompatibleModel(httpx.MockTransport(semantic), "http://model", "m"), RiskPolicyConfig.model_validate(config))
+    risk = asyncio.run(policy.classify_for_scene("合成当前危险", (), (), "youth_psych")).risk
+    assert risk and risk.service_level == "urgent" and risk.escalation_reasons == ["safeguarding"]
+    assert risk.policy_version == policy.config.version and [resource.label for resource in risk.resources] == ["适龄测试资源"]
+    assert calls == 0
+    assert asyncio.run(policy.classify_for_scene("以前：合成当前危险", (), (), "youth_psych")).kind == "normal"
+    assert asyncio.run(policy.classify_for_scene("合成当前危险", (), (), "home_psych")).kind == "normal"
+    assert calls == 2

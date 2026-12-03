@@ -12,9 +12,45 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from app.core.langgraph.consultation_graph import ScopedInput
+from app.schemas.consultation import Answer
 from app.services.consultation.openai_compatible import OpenAICompatibleModel
 from app.services.consultation.provider_http import ProviderUnavailable
 from app.services.consultation.safety import ValidatedImage
+
+
+def test_role_limits_and_support_review_without_sources() -> None:
+    """Exercise role-specific token limits and review a source-free support reply."""
+    limits: list[int] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        limits.append(payload["max_tokens"])
+        data = json.loads(payload["messages"][1]["content"])
+        if "recent_user_messages" in data:
+            return _response({"kind": "normal", "risk_level": "none", "signals": []})
+        assert data["scene"] == "youth_psych"
+        if "emotion" in payload["messages"][0]["content"]:
+            assert "kind、missing、retrieval_query、medical 和 emotion" in payload["messages"][0]["content"]
+            return _response({"kind": "support", "emotion": "unknown", "medical": False, "missing": None, "retrieval_query": None})
+        assert data["support_principles"] == "合成原则" and not data["evidence"]
+        if "draft" in data:
+            assert "拒绝" in payload["messages"][0]["content"] and data["followups"] == ["你想说说吗？"]
+            return _response({"approved": True})
+        return _response({"text": "我听到了。", "source_ids": [], "action_codes": [], "followups": ["你想说说吗？"], "medical": False})
+
+    async def exercise() -> None:
+        model = OpenAICompatibleModel(httpx.MockTransport(respond), "http://model/v1", "m",
+            max_output_tokens=999, safety_max_output_tokens=11, route_max_output_tokens=22,
+            draft_max_output_tokens=33, review_max_output_tokens=44)
+        scoped = ScopedInput("我有点累", (), scene="youth_psych", support_only=True, support_principles="合成原则")
+        await model.assess_safety(scoped.text, (), scene=scoped.scene)
+        assert (await model.route_question(scoped)).kind == "support"
+        candidate = await model.draft(scoped, ())
+        answer = Answer(answer_id="a", sources=[], text=candidate.text, actions=[], followups=list(candidate.followups))
+        assert await model.review(scoped, answer)
+        assert limits == [11, 22, 33, 44]
+
+    asyncio.run(exercise())
 
 
 def _response(result: object) -> httpx.Response:

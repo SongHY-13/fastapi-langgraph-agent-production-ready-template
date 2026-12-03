@@ -229,3 +229,18 @@ RAGFlow 的元数据库、检索引擎和本工程 PostgreSQL/checkpoint 的职�
 | 业务兜底 | 证据不足符合工作流的无法作答计数和转人工策略，不因正常澄清或停止生成错误计数 |
 
 客户尚需提供经审核知识、政策原文及有效性清单、各业务流程、地域范围、审核/发布负责人、资料访问权限、测试问答与期望引用。小程序同事需提供来源卡片/原文预览和功能跳转协议；这些协议未确认前，先使用服务端注册的功能与来源标识联调。
+
+## 11. 跨实例重绑、发布和撤回
+
+在已注入 RAGFlow 连接与只读凭据的部署环境运行。资料负责人先保存审核清单，包括业务来源、场景、有效期、逻辑库名 `logical_dataset`、原文件名 `filename` 和经独立核对的原件 `sha256`。
+
+```bash
+python -m scripts.consultation_catalog --catalog reviewed.json --release release-02
+python -m scripts.consultation_catalog --catalog reviewed.json --release release-02 --output release-02.json
+```
+
+第一条只预览。第二条核对分页清单、唯一匹配、解析状态及原件摘要后创建新文件。确认两次预览一致。遇到无权限、漏页、重名或内容改变，先解决差异。重导入可按库名、文件名和摘要重绑物理 ID；整实例恢复也须核对原 ID 和摘要。
+
+从现有发布目录开始时，保留每项的 `source`、适用范围和审核状态，在审核清单中补登记原件摘要。保留来源示例域名的记录须先换成经核实、用户能打开的原文地址。有效期使用带时区的日期时间，填写起止两端时结束时间须晚于开始时间。首次登记摘要时应从审核通过的原件独立计算并与预览结果核对。
+
+先用隔离实例同时设置候选的 `CONSULTATION_CATALOG_PATH`、`CONSULTATION_PUBLISHED_VERSION` 和 `CONSULTATION_RAGFLOW_DATASET_IDS`。验证已发布且适用的来源能命中，草稿、撤回和错误场景不能命中。核对来源原文后整批切换，排空旧实例。撤回时将记录标为 revoked 并复核在途引用。回退使用与目标索引匹配的目录和白名单，重新应用其后发生的撤回和到期记录，再跑正反例。

@@ -25,6 +25,7 @@ class ConsultationSession(SQLModel, table=True):
 
     __tablename__ = "consultation_sessions"  # pyright: ignore[reportAssignmentType]
     __table_args__ = (
+        CheckConstraint("scene IN ('general', 'home_psych', 'youth_psych')", name="ck_consultation_session_scene"),
         UniqueConstraint(
             "caller_id", "tenant_id", "subject_id", "platform_session_id", name="uq_consultation_session_scope"
         ),
@@ -35,6 +36,7 @@ class ConsultationSession(SQLModel, table=True):
     tenant_id: str
     subject_id: str
     platform_session_id: str
+    scene: str = Field(default="general", sa_column_kwargs={"server_default": "general"})
 
 
 class ConsultationTurn(SQLModel, table=True):
@@ -53,6 +55,7 @@ class ConsultationTurn(SQLModel, table=True):
     input_type: str
     text: str
     attachments: list[dict[str, str]] = Field(sa_column=Column(JSONB, nullable=False))
+    admission_safety: dict[str, JsonValue] | None = Field(default=None, sa_column=Column(JSONB))
     created_at: datetime | None = Field(
         default=None, sa_column=Column(DateTime(timezone=True), nullable=False, server_default=func.clock_timestamp())
     )

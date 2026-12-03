@@ -1,6 +1,7 @@
 """Offline tests for the consultation RAGFlow boundary."""
 
 import asyncio
+from dataclasses import replace
 from datetime import UTC, datetime
 import json
 
@@ -81,6 +82,8 @@ def test_retrieval_sends_only_applicable_catalog_ids_and_uses_catalog_metadata()
     async def run() -> None:
         docs = [
             _doc("good"),
+            replace(_doc("wrong-scene"), scenes=("youth_psych",)),
+            _doc("draft", status="draft"),
             _doc("wrong-region", region="south"),
             _doc("old-version", version="v0"),
             _doc("revoked", status="revoked"),
@@ -166,5 +169,33 @@ def test_verify_sources_revalidates_current_catalog_and_rejects_revoked() -> Non
         assert await adapter.verify_citations(answer, evidence, scope)
         docs.pop()
         assert not await adapter.verify_citations(answer, evidence, scope)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("change", ["document", "digest"])
+def test_citation_check_rejects_rebinding_after_retrieval(change: str) -> None:
+    """The same public source metadata cannot authorize a different indexed document."""
+    async def run() -> None:
+        docs = [_doc("current")]
+
+        async def catalog() -> list[ApprovedDocument]:
+            return docs
+
+        def respond(_: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"code": 0, "data": {"chunks": [
+                {"dataset_id": "dataset", "document_id": "doc-current", "content": "approved passage"},
+            ]}})
+
+        adapter = RAGFlow(httpx.MockTransport(respond), catalog, "https://rag", "key", "v1")
+        scope = RetrievalScope(("dataset",), "north")
+        result = await adapter.retrieve("question", scope)
+        answer = Answer(answer_id="a", text="answer", sources=[docs[0].source], actions=[], followups=[])
+        assert await adapter.verify_citations(answer, result.evidence, scope)
+        if change == "document":
+            docs[0] = replace(docs[0], document_id="new-document")
+        else:
+            docs[0] = replace(docs[0], sha256="updated-digest")
+        assert not await adapter.verify_citations(answer, result.evidence, scope)
 
     asyncio.run(run())

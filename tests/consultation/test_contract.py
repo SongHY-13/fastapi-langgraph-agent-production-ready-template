@@ -113,3 +113,37 @@ def test_mock_fixtures_validate() -> None:
     assert fixtures["expired"]["error"]["retryable"] is False
     assert fixtures["service_busy"]["http_status"] == 503
     assert fixtures["service_busy"]["error"].get("risk") is None
+
+
+def test_scene_mock_replay_and_legacy_shapes() -> None:
+    """Match metadata and handoff recovery to the original task and stream."""
+    root = Path(__file__).resolve().parents[2]
+    cases = json.loads((root / "docs/zh-CN/mock/consultation-v04.json").read_text(encoding="utf-8"))
+    adapter = TypeAdapter[contract.GenerationEvent](contract.GenerationEvent)
+    for name in ("text", "home_psych", "youth_psych", "regenerate"):
+        case = cases[name]
+        result = contract.GenerationResult.model_validate(case["result"]).model_dump(mode="json")
+        metadata = adapter.validate_python(case["events"][1]).model_dump(mode="json")["payload"]
+        assert metadata == {key: value for key, value in result["answer"].items() if key != "text"}
+        if name in {"text", "regenerate"}:
+            assert "psychology" not in metadata
+        else:
+            assert case["submit"]["scene"] == name
+            assert metadata["psychology"]["recommended_codes"] == [item["action_code"] for item in metadata["actions"]]
+    assert cases["home_psych"]["result"]["answer"]["sources"] == []
+    assert cases["youth_psych"]["result"]["answer"]["sources"]
+    conflict = cases["scene_conflict"]
+    assert conflict["session_id"] == cases["home_psych"]["session_id"]
+    assert conflict["submit"]["scene"] != cases["home_psych"]["submit"]["scene"]
+    assert (conflict["http_status"], conflict["error"]["code"]) == (409, "SCENE_CONFLICT")
+    assert cases["youth_risk"]["session_id"] == cases["youth_psych"]["session_id"]
+    assert "scene" not in cases["youth_risk"]["submit"]
+    for name in ("risk", "youth_risk"):
+        case = cases[name]
+        result = contract.GenerationResult.model_validate(case["result"]).model_dump(mode="json")
+        notice, completed = [adapter.validate_python(event).model_dump(mode="json") for event in case["events"]]
+        assert notice["generation_id"] == completed["generation_id"] == case["accepted"]["generation_id"]
+        assert result["risk"] == notice["payload"] == case["result"]["risk"]
+        assert completed["payload"]["answer_id"] is None and result["answer"] is None
+    assert cases["expired"]["generation_id"] == cases["risk"]["accepted"]["generation_id"]
+    assert cases["expired"]["result"] == cases["risk"]["result"]

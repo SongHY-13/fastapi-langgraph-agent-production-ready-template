@@ -16,6 +16,7 @@ from app.schemas.consultation import (
 )
 from app.services.consultation.identity import PlatformPrincipal
 from app.services.consultation.repository import ConsultationRepository, RepositoryError
+from app.services.consultation.safety import AdmissionSafety, SafetyDecision
 from .test_repository import _IsolatedDatabase, isolated_dsn  # noqa: F401
 
 
@@ -30,10 +31,14 @@ def test_regeneration_replay_and_continuity(isolated_dsn: _IsolatedDatabase) -> 
     async def exercise() -> None:
         repo = ConsultationRepository(isolated_dsn.dsn)
         principal = PlatformPrincipal("caller", "tenant", "subject")
-        request = GenerationCreate(client_message_id="first", input_type="text", text="question")
-        original = await repo.create_or_get(principal, "session", request)
+        request = GenerationCreate(client_message_id="first", input_type="text", text="question", scene="youth_psych")
+        snapshot = AdmissionSafety(
+            revision="test", context_hash=AdmissionSafety.context_id(request.text, (), "youth_psych"), kind="normal"
+        )
+        original = await repo.create_or_get(principal, "session", request, admission_safety=snapshot)
         first = await repo.claim()
         assert first and first.history == ()
+        assert first.reusable_safety("test") == SafetyDecision("normal")
         assert await repo.finish(first, answer=answer("original"))
 
         async def regenerate(key: str) -> GenerationAccepted:
@@ -46,6 +51,7 @@ def test_regeneration_replay_and_continuity(isolated_dsn: _IsolatedDatabase) -> 
         assert (await regenerate("initial")).generation_id == failed.generation_id
         lease = await repo.claim()
         assert lease and lease.history == ()
+        assert lease.scene == "youth_psych" and lease.reusable_safety("test") is None
         assert await repo.finish(lease, failure=FailurePayload(code="GENERATION_FAILED", retryable=True))
 
         cancelled = await regenerate("cancel")

@@ -11,6 +11,7 @@ from fastapi.routing import APIRoute
 from slowapi.errors import RateLimitExceeded
 
 from app.core.limiter import limiter
+from app.core.logging import logger
 from app.schemas.consultation import (
     CancelRequest,
     CancelResult,
@@ -20,6 +21,7 @@ from app.schemas.consultation import (
     GenerationResult,
     RegenerateRequest,
 )
+from app.services.consultation.diagnostics import Diagnostics, diagnostic_scope, record_exception
 from app.services.consultation.events import sse_frames
 from app.services.consultation.generations import ConsultationRuntime
 from app.services.consultation.identity import PlatformAuthenticationRequired, PlatformPrincipal, authenticate_platform
@@ -32,6 +34,7 @@ _ERRORS = {
     "INVALID_REQUEST": (422, "Invalid consultation request", False),
     "GENERATION_NOT_FOUND": (404, "Generation unavailable", False),
     "IDEMPOTENCY_CONFLICT": (409, "Message ID was already used", False),
+    "SCENE_CONFLICT": (409, "Session is bound to a different scene", False),
     "REGENERATION_NOT_ALLOWED": (409, "Answer cannot be regenerated", False),
     "GENERATION_IN_PROGRESS": (409, "A generation is in progress", True),
     "EVENT_HISTORY_EXPIRED": (410, "Event history expired", False),
@@ -51,8 +54,7 @@ class ConsultationRoute(APIRoute):
         """Wrap the route with consultation-specific error handling."""
         handler = super().get_route_handler()
 
-        async def handle(request: Request) -> Response:
-            request.state.consultation_request_id = uuid4().hex
+        async def dispatch(request: Request) -> Response:
             try:
                 return await handler(request)
             except RequestValidationError:
@@ -63,13 +65,42 @@ class ConsultationRoute(APIRoute):
                 code = "RATE_LIMITED"
             except RepositoryError as exc:
                 code = exc.code
+            except Exception as exc:
+                record_exception(exc)
+                code = "SERVICE_UNAVAILABLE"
             status, message, retryable = _ERRORS.get(code, _ERRORS["SERVICE_UNAVAILABLE"])
             if code not in _ERRORS:
                 code = "SERVICE_UNAVAILABLE"
+            request.state.consultation_error = code.lower()
             error = ConsultationError(
                 code=code, message=message, retryable=retryable, request_id=request.state.consultation_request_id
             )
             return JSONResponse(error.model_dump(exclude_none=True), status_code=status)
+
+        async def handle(request: Request) -> Response:
+            request_id = uuid4().hex
+            request.state.consultation_request_id = request_id
+            if self.name not in {"submit", "regenerate"}:
+                return await dispatch(request)
+            runtime = getattr(request.app.state, "consultation_runtime", None)
+            slow_seconds = runtime.slow_stage_seconds if isinstance(runtime, ConsultationRuntime) else 5.0
+            diagnostics = Diagnostics(request_id, slow_seconds)
+            with diagnostic_scope(diagnostics):
+                response = await dispatch(request)
+                accepted: GenerationAccepted | None = getattr(request.state, "consultation_accepted", None)
+                if accepted is None:
+                    outcome = getattr(request.state, "consultation_error", "failed")
+                else:
+                    diagnostics.generation_id = accepted.generation_id
+                    outcome = (
+                        "replay"
+                        if diagnostics.replay
+                        else "risk_committed"
+                        if accepted.status == "completed"
+                        else "queued"
+                    )
+                logger.info("consultation_admission_finished", outcome=outcome, **diagnostics.summary())
+                return response
 
         return handle
 
@@ -101,7 +132,9 @@ async def submit(
 ) -> GenerationAccepted:
     """Classify and register a scoped turn."""
     runtime, principal = await _access(request, authorization)
-    return await runtime.submit(principal, session_id, body, request.state.consultation_request_id)
+    accepted = await runtime.submit(principal, session_id, body, request.state.consultation_request_id)
+    request.state.consultation_accepted = accepted
+    return accepted
 
 
 @router.post("/sessions/{session_id}/answers/{answer_id}/regenerate", status_code=202)
@@ -116,7 +149,7 @@ async def regenerate(
 ) -> GenerationAccepted:
     """Queue another attempt for the current ordinary answer."""
     runtime, principal = await _access(request, authorization)
-    return await runtime.regenerate(
+    accepted = await runtime.regenerate(
         principal,
         session_id,
         answer_id,
@@ -124,6 +157,8 @@ async def regenerate(
         body.attachments,
         request.state.consultation_request_id,
     )
+    request.state.consultation_accepted = accepted
+    return accepted
 
 
 @router.get("/generations/{generation_id}")

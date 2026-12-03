@@ -2,24 +2,21 @@
 
 import asyncio
 import json
-from typing import override
+from typing import Literal
 
 import httpx
 
 
+type ProviderReason = Literal["invalid_model_output", "output_truncated", "timeout", "upstream_http_error"]
+
+
 class ProviderUnavailable(Exception):
-    """Provider call failed without exposing confidential request details."""
+    """Retain a controlled failure category across provider boundaries."""
 
-
-class _BorrowedTransport(httpx.AsyncBaseTransport):
-    """Forward requests while the runtime retains ownership of the transport."""
-
-    def __init__(self, transport: httpx.AsyncBaseTransport) -> None:
-        self._transport = transport
-
-    @override
-    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        return await self._transport.handle_async_request(request)
+    def __init__(self, reason: ProviderReason = "invalid_model_output") -> None:
+        """Use a stable reason with no upstream exception text."""
+        self.reason: ProviderReason = reason
+        super().__init__(reason)
 
 
 async def bounded_request(
@@ -34,15 +31,14 @@ async def bounded_request(
 ) -> tuple[bytes, str]:
     """Use a configured transport without redirects, proxies or unbounded buffering."""
     try:
-        async with (
-            asyncio.timeout(timeout),
-            httpx.AsyncClient(
-                transport=_BorrowedTransport(transport), timeout=timeout, trust_env=False, follow_redirects=False
-            ) as client,
-        ):
-            headers = {**headers, "Accept-Encoding": "identity"}
-            async with client.stream(method, url, headers=headers, json=payload) as response:
-                response.raise_for_status()
+        async with asyncio.timeout(timeout):
+            # Use the deployment-owned transport directly. AsyncClient's INFO
+            # access log would otherwise include signed attachment URLs.
+            request = httpx.Request(method, url, headers={**headers, "Accept-Encoding": "identity"}, json=payload)
+            response = await transport.handle_async_request(request)
+            try:
+                if not response.is_success:
+                    raise ProviderUnavailable("upstream_http_error")
                 if response.headers.get("content-encoding", "identity").lower() != "identity":
                     raise ProviderUnavailable
                 body = bytearray()
@@ -51,8 +47,12 @@ async def bounded_request(
                         raise ProviderUnavailable
                     body.extend(chunk)
                 return bytes(body), response.headers.get("content-type", "").split(";", 1)[0].lower()
-    except (httpx.HTTPError, TimeoutError, ValueError):
-        raise ProviderUnavailable from None
+            finally:
+                await response.aclose()
+    except (httpx.TimeoutException, TimeoutError):
+        raise ProviderUnavailable("timeout") from None
+    except (httpx.HTTPError, ValueError):
+        raise ProviderUnavailable("upstream_http_error") from None
 
 
 def parse_json(body: bytes | str) -> object:

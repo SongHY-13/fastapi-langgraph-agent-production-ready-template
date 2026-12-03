@@ -10,7 +10,9 @@ from pydantic import (
     ConfigDict,
     Field,
     JsonValue,
+    SerializerFunctionWrapHandler,
     UrlConstraints,
+    model_serializer,
     model_validator,
 )
 
@@ -20,6 +22,12 @@ MAX_ENCODED_IMAGE_LENGTH = 4 * ((MAX_IMAGE_BYTES + 2) // 3)
 type Identifier = Annotated[str, Field(min_length=1)]
 type HttpsUrl = Annotated[AnyUrl, UrlConstraints(allowed_schemes=["https"], host_required=True)]
 type GenerationStatus = Literal["queued", "running", "cancelling", "completed", "cancelled", "failed"]
+type Scene = Literal["general", "home_psych", "youth_psych"]
+type Emotion = Literal["unknown", "sadness", "fear", "anger", "stress"]
+type RiskSignal = Literal[
+    "self_harm_intent", "self_harm_action", "overdose_signs", "severe_withdrawal",
+    "violence_intent", "acute_psychosis", "safeguarding", "relapse_vulnerability", "uncertain_immediate_safety",
+]
 
 
 class ConsultationModel(BaseModel):
@@ -63,6 +71,7 @@ class GenerationCreate(AttachmentRequest):
     """Submit the current user turn without client-provided identity or history."""
 
     client_message_id: Identifier
+    scene: Scene | None = None
     text: str = Field(default="", repr=False)
     input_type: Literal["text", "voice_transcript"]
 
@@ -114,6 +123,18 @@ class RiskNotice(ConsultationModel):
     status: Literal["human_handoff_required"]
     message: str
     resources: list[RiskResource]
+    escalation_reasons: list[RiskSignal] | None = None
+    service_level: Literal["urgent", "emergency"] | None = None
+    policy_version: Identifier | None = None
+
+    @model_serializer(mode="wrap")
+    def omit_unavailable_handoff_fields(self, serialize: SerializerFunctionWrapHandler):
+        """Preserve the original risk payload on recovery of older notices."""
+        payload = serialize(self)
+        for name in ("escalation_reasons", "service_level", "policy_version"):
+            if payload.get(name) is None:
+                payload.pop(name, None)
+        return payload
 
 
 class Advisory(ConsultationModel):
@@ -141,6 +162,15 @@ class AnswerAction(ConsultationModel):
     params: dict[str, JsonValue]
 
 
+class PsychologyMetadata(ConsultationModel):
+    """Structured psychological support outcome shared with the platform."""
+
+    intent: Literal["support", "information"]
+    emotion: Emotion = "unknown"
+    service_level: Literal["routine", "concern"]
+    recommended_codes: list[Identifier]
+
+
 class AnswerMetadata(ConsultationModel):
     """Metadata shared between the event stream and saved answer."""
 
@@ -148,6 +178,15 @@ class AnswerMetadata(ConsultationModel):
     sources: list[AnswerSource]
     actions: list[AnswerAction]
     followups: list[str]
+    psychology: PsychologyMetadata | None = None
+
+    @model_serializer(mode="wrap")
+    def omit_absent_psychology(self, serialize: SerializerFunctionWrapHandler):
+        """Preserve the established general-scene wire shape."""
+        payload = serialize(self)
+        if self.psychology is None:
+            payload.pop("psychology", None)
+        return payload
 
 
 class Answer(AnswerMetadata):

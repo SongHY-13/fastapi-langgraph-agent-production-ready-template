@@ -41,6 +41,7 @@ dependencies = [
     "uvloop>=0.22.1; platform_system != 'Windows'",
     "asgi-correlation-id>=4.3.4",
     "alembic>=1.18.4",
+    "rich>=13.9",
 ]
 
 [project.optional-dependencies]

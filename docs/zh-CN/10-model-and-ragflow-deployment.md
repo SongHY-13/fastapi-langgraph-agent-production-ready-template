@@ -140,3 +140,28 @@ docker buildx imagetools inspect nats:2.14.2
 `imagetools inspect` 读取 registry manifest。部署 RAGFlow 时使用相同发布版本的 Compose 和配置模板，模型已在外部提供时按现场选择所需 profile。实际验收记录应覆盖文档解析、embedding 入库、允许文档命中、未发布文档排除、重排调用，以及最终引用与发布目录一致。[Docker manifest 检查](https://docs.docker.com/reference/cli/docker/buildx/imagetools/inspect/)
 
 本文的镜像与 ARM64 结论来自官方发布页、源码和 registry 页面核对。客户 ARM64 主机和真实 Qwen/RAGFlow 端点的运行结果由现场验证补齐。
+
+## 发布参数和现场对照
+
+启用心理入口前，在 `CONSULTATION_RISK_POLICY_PATH` 指向的审定策略中配置以下字段。每个入口分别验收，平台按准备情况开放入口。
+
+| 配置位置 | 验收内容 |
+| --- | --- |
+| 策略 `support_principles.home_psych`、`support_principles.youth_psych` | 各自填写负责人审定的沟通原则文本。缺少对应原则时，纯支持分支返回受控回退。 |
+| 策略 `scene_messages`、`resources[].scenes` | 可按场景配置 `urgent` 和 `emergency` 固定话术，缺省继承全局话术。资源须显式列出适用的心理入口，缺省只用于 `general`。核对有效期、值班人及未成年人保护流程。 |
+| 策略 `direct_disclosures` | 可为审定的完整表达配置 `text`、`scenes`、`level` 和 `signal`。用直接表达与否定、引用、既往等近似表达分别验收。 |
+| 目录 `scenes` 与环境变量 `CONSULTATION_SCENE_ACTIONS` | 资料写明适用入口，缺省限通用场景。动作按入口配置 `action_code`、`label`、`params`，逐个验证小程序能打开对应内容。 |
+
+按《06：RAGFlow 检索工具与知识发布设计》第 11 节核对候选版本、目录路径、物理库白名单和索引。登记模型版本、重排配置、超时、并发数及裁决复用开关。用同一批输入和目录先采集五次调用的基线；若使用同版程序关闭复用并设并发为 1，只能衡量这些开关的影响，不能分离两个程序版本的差异。
+
+分别测试单人、双人、长短混合和高风险优先场景。客户端记录点击、收到 202、首段已审核正文或风险提示实际上屏、终态的时间；按请求标识关联服务端排队和各阶段耗时。登记样本量、失败数及分位数，保留平台真实入口、测试接单及断线恢复记录。回退时保留在途任务与风险记录，并按目标目录重新验证撤回与人员适用范围。
+
+从客户端所在网络运行探针，使用已授权的合成主体和测试问题。
+
+```bash
+python -m scripts.consultation_probe --base-url http://127.0.0.1:8002/api/v1/consultations --subject "<已授权的合成主体>" --scene general --question "<合成问题>"
+```
+
+记录 `accepted_ms`、`first_content_ms`、`terminal_ms`，分别对应客户端接收受理响应、首段内容和终态的耗时。真机另记实际渲染时刻，以测量用户看到正文或风险提示的时间。
+
+每次调用使用新会话和消息 ID。用 `request_id`、`generation_id` 关联服务端日志。探针核对 SSE 的正文、答案编号、引用、卡片、心理字段和风险提示与同任务查询一致。断流或补查不一致会返回非零退出码，保留该样本计入失败率。业务验收另记引用能否打开、卡片实际跳转和工单回执。

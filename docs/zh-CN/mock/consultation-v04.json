@@ -249,7 +249,7 @@
     "accepted": {
       "generation_id": "gen_4",
       "user_message_id": "msg_4",
-      "status": "queued",
+      "status": "completed",
       "request_id": "req_gen_4"
     },
     "subscription_id": "sub_gen_4",
@@ -454,6 +454,277 @@
       "risk": null,
       "advisory": null,
       "request_id": "req_result_gen_7"
+    }
+  },
+  "home_psych": {
+    "session_id": "session_8",
+    "submit": {
+      "client_message_id": "local_8",
+      "text": "联调：心理支持",
+      "input_type": "text",
+      "scene": "home_psych"
+    },
+    "accepted": {
+      "generation_id": "gen_8",
+      "user_message_id": "msg_8",
+      "status": "queued",
+      "request_id": "req_gen_8"
+    },
+    "subscription_id": "sub_gen_8",
+    "events": [
+      {
+        "event_id": "gen_8:1",
+        "generation_id": "gen_8",
+        "seq": 1,
+        "type": "answer.delta",
+        "payload": {
+          "answer_id": "ans_8",
+          "text": "听起来你很累。你最希望有人听你说说哪件事？"
+        },
+        "request_id": "req_events_gen_8"
+      },
+      {
+        "event_id": "gen_8:2",
+        "generation_id": "gen_8",
+        "seq": 2,
+        "type": "answer.metadata",
+        "payload": {
+          "answer_id": "ans_8",
+          "sources": [],
+          "actions": [],
+          "followups": [],
+          "psychology": {
+            "intent": "support",
+            "emotion": "stress",
+            "service_level": "routine",
+            "recommended_codes": []
+          }
+        },
+        "request_id": "req_events_gen_8"
+      },
+      {
+        "event_id": "gen_8:3",
+        "generation_id": "gen_8",
+        "seq": 3,
+        "type": "generation.completed",
+        "payload": {
+          "answer_id": "ans_8",
+          "advisory": null
+        },
+        "request_id": "req_events_gen_8"
+      }
+    ],
+    "result": {
+      "status": "completed",
+      "answer": {
+        "answer_id": "ans_8",
+        "sources": [],
+        "actions": [],
+        "followups": [],
+        "psychology": {
+          "intent": "support",
+          "emotion": "stress",
+          "service_level": "routine",
+          "recommended_codes": []
+        },
+        "text": "听起来你很累。你最希望有人听你说说哪件事？"
+      },
+      "risk": null,
+      "advisory": null,
+      "request_id": "req_result_gen_8"
+    }
+  },
+  "youth_psych": {
+    "session_id": "session_9",
+    "submit": {
+      "client_message_id": "local_9",
+      "text": "联调：练习",
+      "input_type": "text",
+      "scene": "youth_psych"
+    },
+    "accepted": {
+      "generation_id": "gen_9",
+      "user_message_id": "msg_9",
+      "status": "queued",
+      "request_id": "req_gen_9"
+    },
+    "subscription_id": "sub_gen_9",
+    "events": [
+      {
+        "event_id": "gen_9:1",
+        "generation_id": "gen_9",
+        "seq": 1,
+        "type": "answer.delta",
+        "payload": {
+          "answer_id": "ans_9",
+          "text": "这是一条联调用合成答复。下方卡片用于测试前端展示。"
+        },
+        "request_id": "req_events_gen_9"
+      },
+      {
+        "event_id": "gen_9:2",
+        "generation_id": "gen_9",
+        "seq": 2,
+        "type": "answer.metadata",
+        "payload": {
+          "answer_id": "ans_9",
+          "sources": [
+            {
+              "source_id": "fixture-youth-doc",
+              "title": "联调示例资料",
+              "source_url": "https://example.com/",
+              "effective_status": "effective",
+              "document_number": null
+            }
+          ],
+          "actions": [
+            {
+              "action_code": "fixture_youth_exercise",
+              "label": "青少年练习（联调）",
+              "params": {}
+            }
+          ],
+          "followups": [
+            "联调：无依据",
+            "联调：人工"
+          ],
+          "psychology": {
+            "intent": "information",
+            "emotion": "stress",
+            "service_level": "routine",
+            "recommended_codes": [
+              "fixture_youth_exercise"
+            ]
+          }
+        },
+        "request_id": "req_events_gen_9"
+      },
+      {
+        "event_id": "gen_9:3",
+        "generation_id": "gen_9",
+        "seq": 3,
+        "type": "generation.completed",
+        "payload": {
+          "answer_id": "ans_9",
+          "advisory": null
+        },
+        "request_id": "req_events_gen_9"
+      }
+    ],
+    "result": {
+      "status": "completed",
+      "answer": {
+        "answer_id": "ans_9",
+        "sources": [
+          {
+            "source_id": "fixture-youth-doc",
+            "title": "联调示例资料",
+            "source_url": "https://example.com/",
+            "effective_status": "effective",
+            "document_number": null
+          }
+        ],
+        "actions": [
+          {
+            "action_code": "fixture_youth_exercise",
+            "label": "青少年练习（联调）",
+            "params": {}
+          }
+        ],
+        "followups": [
+          "联调：无依据",
+          "联调：人工"
+        ],
+        "psychology": {
+          "intent": "information",
+          "emotion": "stress",
+          "service_level": "routine",
+          "recommended_codes": [
+            "fixture_youth_exercise"
+          ]
+        },
+        "text": "这是一条联调用合成答复。下方卡片用于测试前端展示。"
+      },
+      "risk": null,
+      "advisory": null,
+      "request_id": "req_result_gen_9"
+    }
+  },
+  "youth_risk": {
+    "session_id": "session_9",
+    "submit": {
+      "client_message_id": "local_10",
+      "text": "联调：高风险",
+      "input_type": "text"
+    },
+    "accepted": {
+      "generation_id": "gen_10",
+      "user_message_id": "msg_10",
+      "status": "completed",
+      "request_id": "req_gen_10"
+    },
+    "subscription_id": "sub_gen_10",
+    "events": [
+      {
+        "event_id": "gen_10:1",
+        "generation_id": "gen_10",
+        "seq": 1,
+        "type": "risk.notice",
+        "payload": {
+          "status": "human_handoff_required",
+          "message": "联调场景已触发风险提示。",
+          "resources": [],
+          "escalation_reasons": [
+            "safeguarding"
+          ],
+          "service_level": "urgent",
+          "policy_version": "fixture-v1"
+        },
+        "request_id": "req_events_gen_10"
+      },
+      {
+        "event_id": "gen_10:2",
+        "generation_id": "gen_10",
+        "seq": 2,
+        "type": "generation.completed",
+        "payload": {
+          "answer_id": null,
+          "advisory": null
+        },
+        "request_id": "req_events_gen_10"
+      }
+    ],
+    "result": {
+      "status": "completed",
+      "answer": null,
+      "risk": {
+        "status": "human_handoff_required",
+        "message": "联调场景已触发风险提示。",
+        "resources": [],
+        "escalation_reasons": [
+          "safeguarding"
+        ],
+        "service_level": "urgent",
+        "policy_version": "fixture-v1"
+      },
+      "advisory": null,
+      "request_id": "req_result_gen_10"
+    }
+  },
+  "scene_conflict": {
+    "session_id": "session_8",
+    "submit": {
+      "client_message_id": "local_conflict",
+      "scene": "youth_psych",
+      "input_type": "text",
+      "text": "联调：心理支持"
+    },
+    "http_status": 409,
+    "error": {
+      "code": "SCENE_CONFLICT",
+      "message": "Session is bound to a different scene",
+      "retryable": false,
+      "request_id": "req_conflict"
     }
   }
 }

@@ -20,13 +20,17 @@ from app.core.langgraph.consultation_graph import (
     RouteKind,
     ScopedInput,
 )
-from app.schemas.consultation import MAX_IMAGE_BYTES, Answer, AnswerAction
+from app.schemas.consultation import MAX_IMAGE_BYTES, Answer, AnswerAction, Emotion, Scene
+from app.services.consultation.diagnostics import record_exception, record_model_call, record_usage
 from app.services.consultation.prompts import (
     DRAFT_PROMPT,
+    PSYCH_ROUTING_PROMPT,
     REVIEW_PROMPT,
     ROUTING_PROMPT,
     SAFETY_ASSESSMENT_PROMPT,
     SCOPE_PROMPT,
+    SUPPORT_DRAFT_PROMPT,
+    SUPPORT_REVIEW_PROMPT,
 )
 from app.services.consultation.provider_http import ProviderUnavailable, bounded_request, parse_json
 from app.services.consultation.safety import SafetyDecision, ValidatedImage
@@ -63,6 +67,8 @@ def _completion_response(body: bytes) -> tuple[str, object]:
         raise ProviderUnavailable
     try:
         choice = envelope["choices"][0]
+        if isinstance(choice, dict) and choice.get("finish_reason") == "length":
+            raise ProviderUnavailable("output_truncated")
         if not isinstance(choice, dict) or choice.get("finish_reason") != "stop":
             raise ProviderUnavailable
         value = choice["message"]["content"]
@@ -124,6 +130,8 @@ def _streamed_completion_response(body: bytes) -> tuple[str, object]:
 
         reason = choice.get("finish_reason")
         if reason is not None:
+            if reason == "length":
+                raise ProviderUnavailable("output_truncated")
             if reason != "stop":
                 raise ProviderUnavailable
             finished = True
@@ -154,6 +162,11 @@ class OpenAICompatibleModel:
     trace_client: Langfuse | None = field(default=None, repr=False)
     qwen_disable_thinking: bool = False
     stream: bool = False
+    safety_max_output_tokens: int | None = None
+    route_max_output_tokens: int | None = None
+    draft_max_output_tokens: int | None = None
+    review_max_output_tokens: int | None = None
+    scene_actions: dict[Scene, tuple[AnswerAction, ...]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         """Validate deployment settings before processing consultation data."""
@@ -175,6 +188,9 @@ class OpenAICompatibleModel:
             raise ValueError("invalid consultation token limit field")
         if type(self.max_output_tokens) is not int or self.max_output_tokens < 1:
             raise ValueError("invalid consultation output token limit")
+        for limit in (self.safety_max_output_tokens, self.route_max_output_tokens, self.draft_max_output_tokens, self.review_max_output_tokens):
+            if limit is not None and (type(limit) is not int or limit < 1):
+                raise ValueError("invalid role output token limit")
         if self.temperature is not None and (not isfinite(self.temperature) or not 0 <= self.temperature <= 2):
             raise ValueError("invalid consultation temperature")
         if self.top_p is not None and (not isfinite(self.top_p) or not 0 <= self.top_p <= 1):
@@ -199,9 +215,13 @@ class OpenAICompatibleModel:
                 raise ProviderUnavailable
             encoded = base64.b64encode(image.content).decode("ascii")
             content.append({"type": "image_url", "image_url": {"url": f"data:{image.media_type};base64,{encoded}"}})
+        limit = {
+            "safety": self.safety_max_output_tokens, "scope": self.route_max_output_tokens,
+            "draft": self.draft_max_output_tokens, "review": self.review_max_output_tokens,
+        }[operation] or self.max_output_tokens
         payload: dict[str, object] = {
             "model": self.model,
-            self.token_limit_field: self.max_output_tokens,
+            self.token_limit_field: limit,
             "messages": [
                 {"role": "system", "content": instruction},
                 {"role": "user", "content": content if images else content[0]["text"]},
@@ -229,13 +249,14 @@ class OpenAICompatibleModel:
                 name=f"consultation_{operation}",
                 as_type="generation",
                 model=self.model,
-                model_parameters={"max_output_tokens": self.max_output_tokens},
+                model_parameters={"max_output_tokens": limit},
                 metadata={"image_count": len(images)},
             )
             if self.trace_client is not None
             else nullcontext()
         )
         with observation as generation:
+            record_model_call()
             body, content_type = await bounded_request(
                 self.transport,
                 "POST",
@@ -251,6 +272,7 @@ class OpenAICompatibleModel:
                 value, usage = _streamed_completion_response(body)
             else:
                 value, usage = _completion_response(body)
+            record_usage(usage)
             result = parse_json(value)
             if not isinstance(result, dict):
                 raise ProviderUnavailable
@@ -265,12 +287,12 @@ class OpenAICompatibleModel:
             return result
 
     async def assess_safety(
-        self, text: str, images: tuple[ValidatedImage, ...], *, history: tuple[str, ...] = ()
+        self, text: str, images: tuple[ValidatedImage, ...], *, history: tuple[str, ...] = (), scene: Scene = "general"
     ) -> dict[str, object]:
         """Return structured risk evidence for a separately reviewed policy to interpret."""
         result = await self._chat(
             SAFETY_ASSESSMENT_PROMPT,
-            {"text": text, "recent_user_messages": list(history)},
+            {"text": text, "recent_user_messages": list(history), **({"scene": scene} if scene != "general" else {})},
             images,
             operation="safety",
         )
@@ -293,7 +315,8 @@ class OpenAICompatibleModel:
         """Classify input without accepting model-generated risk notices."""
         try:
             result = await self.assess_safety(text, images)
-        except ProviderUnavailable:
+        except ProviderUnavailable as exc:
+            record_exception(exc)
             return SafetyDecision("unavailable")
         kind = result.get("kind")
         if kind == "normal":
@@ -318,17 +341,29 @@ class OpenAICompatibleModel:
 
     async def route_question(self, scoped: ScopedInput) -> ConsultationRoute:
         """Build a typed route and accept only a suitable contextual search hint."""
+        psychological = scoped.scene != "general"
         result = await self._chat(
-            ROUTING_PROMPT,
-            {"question": scoped.text, "history": scoped.history},
+            PSYCH_ROUTING_PROMPT if psychological else ROUTING_PROMPT,
+            {"question": scoped.text, "history": scoped.history, **({"scene": scoped.scene} if psychological else {})},
             scoped.images,
             operation="scope",
         )
-        if result.keys() != {"kind", "missing", "retrieval_query", "medical"}:
+        keys = {"kind", "missing", "retrieval_query", "medical"}
+        if psychological:
+            keys.add("emotion")
+        if result.keys() != keys:
             raise ProviderUnavailable
+        raw_emotion = result.get("emotion", "unknown")
+        if raw_emotion not in ("unknown", "sadness", "fear", "anger", "stress"):
+            raise ProviderUnavailable
+        emotion = cast(Emotion, raw_emotion)
         raw_kind = result["kind"]
         missing = result["missing"]
         medical = result["medical"]
+        if psychological and raw_kind == "support":
+            if missing is not None or medical is not False or result["retrieval_query"] is not None:
+                raise ProviderUnavailable
+            return ConsultationRoute("support", emotion=emotion)
         if raw_kind not in ("answer", "clarify", "legal_handoff", "out_of_scope") or not isinstance(medical, bool):
             raise ProviderUnavailable
         kind = cast(RouteKind, raw_kind)
@@ -350,23 +385,27 @@ class OpenAICompatibleModel:
             or _PERSONAL_NUMBER.search(query)
         ):
             query = ""
-        return ConsultationRoute("answer", retrieval_query=query or None, medical=medical)
+        return ConsultationRoute("answer", retrieval_query=query or None, medical=medical, emotion=emotion)
 
     async def draft(self, scoped: ScopedInput, evidence: tuple[Evidence, ...]) -> Candidate:
         """Draft using approved excerpts and cite only current evidence IDs."""
         passages = _ranked_passages(evidence)
-        if not passages:
+        support = scoped.support_only and scoped.scene != "general" and bool(scoped.support_principles.strip())
+        if not passages and not support:
             raise ProviderUnavailable
         source_ids = {passage["source_id"] for passage in passages}
-        actions = {action.action_code: action for action in self.allowed_actions}
+        scoped_actions = self.scene_actions.get(scoped.scene, self.allowed_actions if scoped.scene == "general" else ())
+        actions = {action.action_code: action for action in scoped_actions if not support}
         result = await self._chat(
-            DRAFT_PROMPT,
+            SUPPORT_DRAFT_PROMPT if support else DRAFT_PROMPT,
             {
                 "question": scoped.text,
                 "retrieval_query": scoped.retrieval_query,
                 "history": scoped.history,
                 "evidence": passages,
                 "allowed_action_codes": list(actions),
+                "scene": scoped.scene,
+                "support_principles": scoped.support_principles,
             },
             scoped.images,
             operation="draft",
@@ -377,18 +416,18 @@ class OpenAICompatibleModel:
             raise ProviderUnavailable
         if (
             not isinstance(ids, list)
-            or not ids
+            or (not ids and not support)
             or any(not isinstance(item, str) or item not in source_ids for item in ids)
         ):
             raise ProviderUnavailable
         medical = result.get("medical")
-        if type(medical) is not bool:
+        if type(medical) is not bool or (support and medical):
             raise ProviderUnavailable
         followups = result.get("followups", [])
         codes = result.get("action_codes", [])
         if (
             not isinstance(followups, list)
-            or len(followups) > 3
+            or len(followups) > (1 if support else 3)
             or any(not isinstance(item, str) or not item.strip() or len(item) > 120 for item in followups)
         ):
             raise ProviderUnavailable
@@ -410,22 +449,28 @@ class OpenAICompatibleModel:
         """Review the displayed result against the cited excerpts."""
         source_ids = {source.source_id for source in answer.sources}
         passages = [passage for passage in _ranked_passages(scoped.evidence) if passage["source_id"] in source_ids]
-        if not passages or {passage["source_id"] for passage in passages} != source_ids:
+        support = scoped.support_only and scoped.scene != "general" and bool(scoped.support_principles.strip())
+        if support and (passages or source_ids or answer.actions):
             return False
-        try:
-            result = await self._chat(
-                REVIEW_PROMPT,
-                {
-                    "question": scoped.text,
-                    "retrieval_query": scoped.retrieval_query,
-                    "evidence": passages,
-                    "draft": answer.text,
-                    "followups": answer.followups,
-                    "actions": [action.model_dump(mode="json") for action in answer.actions],
-                },
-                scoped.images,
-                operation="review",
-            )
-        except ProviderUnavailable:
+        if (not passages and not support) or {passage["source_id"] for passage in passages} != source_ids:
             return False
-        return result == {"approved": True} and result["approved"] is True
+        result = await self._chat(
+            SUPPORT_REVIEW_PROMPT if support else REVIEW_PROMPT,
+            {
+                "question": scoped.text,
+                "retrieval_query": scoped.retrieval_query,
+                "evidence": passages,
+                "draft": answer.text,
+                "scene": scoped.scene,
+                "history": scoped.history,
+                "support_principles": scoped.support_principles,
+                "psychology": answer.psychology.model_dump() if answer.psychology else None,
+                "followups": answer.followups,
+                "actions": [action.model_dump(mode="json") for action in answer.actions],
+            },
+            scoped.images,
+            operation="review",
+        )
+        if result.keys() != {"approved"} or type(result["approved"]) is not bool:
+            raise ProviderUnavailable
+        return result["approved"]

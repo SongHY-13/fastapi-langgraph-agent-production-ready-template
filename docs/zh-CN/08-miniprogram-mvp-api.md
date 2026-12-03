@@ -152,3 +152,13 @@ data: {"event_id":"gen_1:3","generation_id":"gen_1","seq":3,"type":"answer.delta
 JSON 错误格式：`{"code":"GENERATION_IN_PROGRESS","message":"当前回复仍在生成","retryable":true,"request_id":"req_1"}`。平台登录失效由平台处理。AI 返回 `401` 时检查真实 TCP 对端是否在可信网段以及用户标识头是否有效。`403/404` 提示不可访问，`409` 按错误码提示，`429/503` 提示稍后重试。若 `503` 附带与 `risk.notice` 同结构的 `risk`，仍需展示提示和转人工入口。
 
 联调前请同事提供 **流式转发方式、平台会话 ID 与用户标识示例、图片上传及读取测试样例、首批功能编码与页面映射**。具体分工和验收材料见 [材料与验收](07-materials-and-acceptance.md)。
+
+### 心理入口与同一任务恢复
+
+平台在新会话首次提问时按入口设置 `scene`。可选值为 `general`、`home_psych` 和 `youth_psych`。通用入口可沿用原请求。已绑定会话的续问省略该字段会继承原值，重新生成也沿用原场景。显式切换返回 `409 SCENE_CONFLICT`，切换入口时应新建会话。年龄、通知对象和工单归属由平台核实。
+
+居家和青少年普通答案可在 `answer.metadata.payload.psychology` 及补查的 `answer.psychology` 中返回相同对象。字段 `intent` 为 `support` 或 `information`，`emotion` 为 `unknown/sadness/fear/anger/stress`，`service_level` 为 `routine/concern`。纯支持回应可无来源。具体练习使用本场景审核的来源和卡片，`recommended_codes` 对应卡片编码。旧通用答案保持原来的 JSON 和 SSE 字段。
+
+升级事件可带 `escalation_reasons`、`service_level`（`urgent/emergency`）及 `policy_version`。平台在收到 202 时保存任务 ID，即使返回状态已是 `completed` 也要读取事件或补查结果。按同一 `generation_id` 幂等承接，恢复风险卡时读取 `risk`；此时 `answer` 和终态事件的 `answer_id` 均为空。旧风险记录可缺少新增字段。
+
+离线 mock 的 `home_psych` 和 `youth_psych` 分别演示支持与适龄练习。先使用 `home_psych` 的会话即可演练 `scene_conflict`；`youth_risk` 演示在既有青少年会话省略场景续问和断线补查。合成 fixture 对应输入为「联调：心理支持」「联调：练习」「联调：高风险」。真实素材、卡片页面、值班联系和测试工单回执需由平台与专业负责人现场验证。
