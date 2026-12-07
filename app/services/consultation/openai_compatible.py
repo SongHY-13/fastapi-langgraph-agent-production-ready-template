@@ -387,15 +387,22 @@ class OpenAICompatibleModel:
             query = ""
         return ConsultationRoute("answer", retrieval_query=query or None, medical=medical, emotion=emotion)
 
+    def _eligible_actions(self, scoped: ScopedInput) -> dict[str, AnswerAction]:
+        configured = self.scene_actions.get(scoped.scene, self.allowed_actions if scoped.scene == "general" else ())
+        return {
+            action.action_code: action
+            for action in configured
+            if not scoped.support_only or action.prefill_text is not None
+        }
+
     async def draft(self, scoped: ScopedInput, evidence: tuple[Evidence, ...]) -> Candidate:
         """Draft using approved excerpts and cite only current evidence IDs."""
         passages = _ranked_passages(evidence)
         support = scoped.support_only and scoped.scene != "general" and bool(scoped.support_principles.strip())
-        if not passages and not support:
+        if (support and evidence) or (not passages and not support):
             raise ProviderUnavailable
         source_ids = {passage["source_id"] for passage in passages}
-        scoped_actions = self.scene_actions.get(scoped.scene, self.allowed_actions if scoped.scene == "general" else ())
-        actions = {action.action_code: action for action in scoped_actions if not support}
+        actions = self._eligible_actions(scoped)
         result = await self._chat(
             SUPPORT_DRAFT_PROMPT if support else DRAFT_PROMPT,
             {
@@ -404,6 +411,10 @@ class OpenAICompatibleModel:
                 "history": scoped.history,
                 "evidence": passages,
                 "allowed_action_codes": list(actions),
+                "action_choices": [
+                    {"action_code": action.action_code, "label": action.label, "prefill_text": action.prefill_text}
+                    for action in actions.values()
+                ],
                 "scene": scoped.scene,
                 "support_principles": scoped.support_principles,
             },
@@ -434,6 +445,7 @@ class OpenAICompatibleModel:
         if (
             not isinstance(codes, list)
             or len(codes) > len(actions)
+            or (support and len(codes) > 1)
             or any(not isinstance(code, str) or code not in actions for code in codes)
         ):
             raise ProviderUnavailable
@@ -450,8 +462,15 @@ class OpenAICompatibleModel:
         source_ids = {source.source_id for source in answer.sources}
         passages = [passage for passage in _ranked_passages(scoped.evidence) if passage["source_id"] in source_ids]
         support = scoped.support_only and scoped.scene != "general" and bool(scoped.support_principles.strip())
-        if support and (passages or source_ids or answer.actions):
-            return False
+        if support:
+            eligible = self._eligible_actions(scoped)
+            if (
+                scoped.evidence
+                or source_ids
+                or len(answer.actions) > 1
+                or any(eligible.get(action.action_code) != action for action in answer.actions)
+            ):
+                return False
         if (not passages and not support) or {passage["source_id"] for passage in passages} != source_ids:
             return False
         result = await self._chat(

@@ -11,6 +11,7 @@
     "document_id": "REPLACE_WITH_DRUG_BASICS_DOCUMENT_ID",
     "published_version": "REPLACE_WITH_REVIEWED_PUBLICATION_VERSION",
     "status": "draft",
+    "scenes": ["general"],
     "jurisdiction": null,
     "effective_from": null,
     "effective_until": null
@@ -27,6 +28,7 @@
     "document_id": "REPLACE_WITH_DRUG_KNOWLEDGE_DOCUMENT_ID",
     "published_version": "REPLACE_WITH_REVIEWED_PUBLICATION_VERSION",
     "status": "draft",
+    "scenes": ["general"],
     "jurisdiction": null,
     "effective_from": null,
     "effective_until": null
@@ -43,6 +45,7 @@
     "document_id": "REPLACE_WITH_REHAB_REGULATION_MPS_DOCUMENT_ID",
     "published_version": "REPLACE_WITH_REVIEWED_PUBLICATION_VERSION",
     "status": "draft",
+    "scenes": ["general"],
     "jurisdiction": null,
     "effective_from": null,
     "effective_until": null
@@ -59,6 +62,7 @@
     "document_id": "REPLACE_WITH_REHAB_REGULATION_GAZETTE_DOCUMENT_ID",
     "published_version": "REPLACE_WITH_REVIEWED_PUBLICATION_VERSION",
     "status": "draft",
+    "scenes": ["general"],
     "jurisdiction": null,
     "effective_from": null,
     "effective_until": null
@@ -75,6 +79,7 @@
     "document_id": "REPLACE_WITH_AI_CONSULTATION_PART_EIGHT_DOCUMENT_ID",
     "published_version": "REPLACE_WITH_REVIEWED_PUBLICATION_VERSION",
     "status": "draft",
+    "scenes": ["general"],
     "jurisdiction": null,
     "effective_from": null,
     "effective_until": null

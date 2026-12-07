@@ -96,7 +96,7 @@ v0.4 · 首轮 mock 和联调的接口基线。已实现范围及接入条件见
 
 ### E. 来源、功能卡片与风险提示
 
-来源和卡片随回答返回。高风险时，AI 返回 `risk.notice`，其中 `status="human_handoff_required"` 表示应显示提示和转人工入口，不代表已受理。按钮如何触发、人工咨询及回复如何继续显示在当前窗口，由小程序/平台负责；AI 接口不创建工单、不查询人工进度。用户点击来源时打开 `source_url`：首期返回已审核、平台允许打开的 HTTPS 原文链接。功能卡片按平台编码映射跳转。
+来源和卡片随回答返回。高风险时，AI 返回 `risk.notice`，其中 `status="human_handoff_required"` 表示应显示提示和转人工入口，不代表已受理。按钮如何触发、人工咨询及回复如何继续显示在当前窗口，由小程序/平台负责；AI 接口不创建工单、不查询人工进度。用户点击来源时打开 `source_url`：首期返回已审核、平台允许打开的 HTTPS 原文链接。卡片支持[预填对话](#对话卡片怎么演示)和平台页面跳转。
 
 同一会话连续两轮因无可用依据或超出范围而无法回答，或本轮明确要求人工时，AI 可返回普通建议 `advisory={"code":"human_handoff_suggested","reason":"consecutive_unanswered"}`；主动要求时 `reason` 为 `user_requested`。平台决定是否展示人工入口。有效作答重置连续计数；澄清、违规拒答、高风险、取消、重复提交及系统繁忙不计为无法回答。普通建议与 `risk` 分开。
 
@@ -134,7 +134,7 @@ data: {"event_id":"gen_1:3","generation_id":"gen_1","seq":3,"type":"answer.delta
 }
 ```
 
-没有来源、卡片或追问时对应数组为空。来源地址由平台代理打开；卡片按平台约定的 `action_code` 映射页面，未识别的编码不跳转。风险资源最小展示字段为 `label`、`contact`；无已核验资源时返回空数组。
+没有来源、卡片或追问时对应数组为空。来源地址由平台代理打开。遇到 `params.kind="prefill_message"` 时，仅将 `params.text` 填入输入框。其他卡片按平台约定的 `action_code` 映射页面，未识别的编码不跳转。风险资源最小展示字段为 `label`、`contact`；无已核验资源时返回空数组。
 
 政策来源的 `title` 为政策名称，并返回 `document_number`（无文号为 null）及当前有效状态 `effective_status="effective"`；失效政策不能用于现行问答。医学科普回答的审核后正文包含客户要求的医学提示。违法交易等违规问题返回审核后的拒答，不以普通系统错误代替拒答。
 
@@ -162,3 +162,23 @@ JSON 错误格式：`{"code":"GENERATION_IN_PROGRESS","message":"当前回复仍
 升级事件可带 `escalation_reasons`、`service_level`（`urgent/emergency`）及 `policy_version`。平台在收到 202 时保存任务 ID，即使返回状态已是 `completed` 也要读取事件或补查结果。按同一 `generation_id` 幂等承接，恢复风险卡时读取 `risk`；此时 `answer` 和终态事件的 `answer_id` 均为空。旧风险记录可缺少新增字段。
 
 离线 mock 的 `home_psych` 和 `youth_psych` 分别演示支持与适龄练习。先使用 `home_psych` 的会话即可演练 `scene_conflict`；`youth_risk` 演示在既有青少年会话省略场景续问和断线补查。合成 fixture 对应输入为「联调：心理支持」「联调：练习」「联调：高风险」。真实素材、卡片页面、值班联系和测试工单回执需由平台与专业负责人现场验证。
+
+### 对话卡片怎么演示
+
+前端可先播放[离线 mock](mock/consultation-v04.json) 的 `home_psych` 用例。收到 `answer.metadata` 后，应显示「聊聊最难熬的时候」；从任务结果恢复时应能显示同一张卡。
+
+在 `configured` 模式下，内置策略从同一份文件读取两个心理入口的 `support_principles` 和三个入口的 `scene_actions`。每个入口预设三张候选卡，服务根据当前这轮的需要选择。客户可在本地策略文件修改标签、预填文字和场景归属，重启服务后生效。[试行策略与九张卡片](../../config/consultation/risk-policy.draft.json)
+
+纯倾听时每轮最多展示一张预填卡。对方只想被倾听时，可以直接回应，不推卡。例如青少年入口收到“我有点烦，想继续聊聊，可我不知道从哪儿说起”。完整回应通过审核后，可能在 `answer.metadata` 事件的 `payload.actions` 和补查结果的 `answer.actions` 中看到这张卡。
+
+```json
+{
+  "action_code": "youth_name_a_feeling",
+  "label": "说说现在的心情",
+  "params": {"kind": "prefill_message", "text": "我想先说说现在的心情。"}
+}
+```
+
+小程序把 `label` 显示成按钮。用户点按后，将 `params.text` 作为纯文本放进可编辑输入框。用户可以修改或放弃；确认发送时沿用当前会话，生成新的 `client_message_id`，照常走安全判断。这个交互只需在小程序实现一次，各场景共用，无需跳转链接或平台注册数据库。空 `actions` 表示本轮只展示回答；风险结果展示 `risk`。客户另有预约或内容详情页时，可沿用平台已登记的 `action_code` 和页面映射。
+
+居家卡片聚焦当事人愿意谈的困难、曾经有用的支持和自己愿意迈出的一小步。青少年卡片聚焦感受、同伴压力和由本人选择的安全支持对象。这些中文卡片和沟通原则是项目组参考动机式访谈与适龄心理支持指南拟定的试行内容，专业审核状态记录在策略文件中。具体练习仍需本场景已发布的资料。[SAMHSA 动机式访谈指南](https://library.samhsa.gov/product/advisory-using-motivational-interviewing-substance-use-disorder-treatment-based-tip-35) · [WHO 与 UNICEF 青少年心理支持工具包](https://www.who.int/publications/i/item/9789240025554) · [WHO 与 UNODC 药物使用障碍治疗国际标准](https://www.who.int/publications/i/item/international-standards-for-the-treatment-of-drug-use-disorders)

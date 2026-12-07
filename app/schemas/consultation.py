@@ -155,11 +155,19 @@ class AnswerSource(ConsultationModel):
 
 
 class AnswerAction(ConsultationModel):
-    """A platform-defined action identifier and its parameters."""
+    """A configured dialogue or platform action and its display parameters."""
 
     action_code: Identifier
     label: str
     params: dict[str, JsonValue]
+
+    @property
+    def prefill_text(self) -> str | None:
+        """Return the editable message for a dialogue-only action."""
+        if self.params.keys() != {"kind", "text"} or self.params.get("kind") != "prefill_message":
+            return None
+        text = self.params["text"]
+        return text if isinstance(text, str) and text.strip() else None
 
 
 class PsychologyMetadata(ConsultationModel):

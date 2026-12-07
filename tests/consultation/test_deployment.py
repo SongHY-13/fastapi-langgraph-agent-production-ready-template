@@ -13,8 +13,8 @@ from pydantic import ValidationError
 
 from app.consultation_main import create_app
 from app.core.config import Environment, settings
-from app.core.langgraph.consultation_graph import ScopedInput
-from app.schemas.consultation import GenerationCreate, RiskNotice
+from app.core.langgraph.consultation_graph import ConsultationRoute, ScopedInput
+from app.schemas.consultation import GenerationCreate, RiskNotice, Scene
 from app.services.consultation import deployment, runtime
 from app.services.consultation.deployment import (
     ConsultationDeploymentSettings,
@@ -178,6 +178,87 @@ def test_configured_mode_uses_deployment_policy(monkeypatch: pytest.MonkeyPatch,
             assert decision is not None and decision.status == "human_handoff_required"
 
     asyncio.run(start())
+
+
+@pytest.mark.parametrize(
+    ("legacy_general", "scene_overrides", "expected"),
+    [
+        (None, None, ("general-file", "home-file", "youth-file")),
+        ([], None, (None, "home-file", "youth-file")),
+        ([{"action_code": "legal", "label": "legacy", "params": {}}], {"youth_psych": []}, ("legacy", "home-file", None)),
+        (
+            [{"action_code": "legal", "label": "legacy", "params": {}}],
+            {"general": [{"action_code": "legal", "label": "scene-env", "params": {}}]},
+            ("scene-env", "home-file", "youth-file"),
+        ),
+        (None, {"general": [], "home_psych": [], "youth_psych": []}, None),
+        (
+            None,
+            {"general": [{"action_code": "legal", "label": "续聊", "params": {"kind": "prefill_message", "text": "继续"}}]},
+            None,
+        ),
+    ],
+)
+def test_configured_actions_use_scene_policy_with_explicit_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    legacy_general: list[dict[str, object]] | None,
+    scene_overrides: dict[str, list[dict[str, object]]] | None,
+    expected: tuple[str | None, ...] | None,
+) -> None:
+    """The route callback and released cards share the same resolved allowlist."""
+    catalog = tmp_path / "catalog.json"
+    catalog.write_text("[]", encoding="utf-8")
+    scenes: tuple[Scene, ...] = ("general", "home_psych", "youth_psych")
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({
+        "version": "test", "status": "draft", "urgent_message": "test", "emergency_message": "test",
+        "scene_actions": {
+            scene: [{"action_code": "legal", "label": label, "params": {}}]
+            for scene, label in zip(scenes, ("general-file", "home-file", "youth-file"), strict=True)
+        },
+    }), encoding="utf-8")
+    for name, value in {
+        "CALLER_ID": "platform", "TENANT_ID": "tenant", "POLICY_MODULE": "app.services.consultation.risk_policy",
+        "RISK_POLICY_PATH": str(policy), "ALLOW_DRAFT_POLICY": "true", "MODEL_BASE_URL": "https://model.example.test",
+        "MODEL_ID": "model", "RAGFLOW_BASE_URL": "https://rag.example.test", "RAGFLOW_API_KEY": "synthetic",
+        "RAGFLOW_DATASET_IDS": '["dataset"]', "CATALOG_PATH": str(catalog), "PUBLISHED_VERSION": "release",
+        "LEGAL_AID_ACTION_CODE": "legal",
+    }.items():
+        monkeypatch.setenv(f"CONSULTATION_{name}", value)
+    monkeypatch.delenv("CONSULTATION_ALLOWED_ACTIONS", raising=False)
+    monkeypatch.delenv("CONSULTATION_SCENE_ACTIONS", raising=False)
+    if legacy_general is not None:
+        monkeypatch.setenv("CONSULTATION_ALLOWED_ACTIONS", json.dumps(legacy_general))
+    if scene_overrides is not None:
+        monkeypatch.setenv("CONSULTATION_SCENE_ACTIONS", json.dumps(scene_overrides))
+    monkeypatch.setattr(deployment, "_check_schema", AsyncMock())
+    monkeypatch.setattr(settings, "LANGFUSE_TRACING_ENABLED", False)
+    monkeypatch.setattr(OpenAICompatibleModel, "assess_safety", AsyncMock(return_value={
+        "kind": "normal", "risk_level": "none", "signals": [],
+    }))
+
+    async def route(model: OpenAICompatibleModel, scoped: ScopedInput) -> ConsultationRoute:
+        assert expected is not None
+        label = expected[scenes.index(scoped.scene)]
+        assert [card.label for card in model.scene_actions[scoped.scene]] == ([label] if label else [])
+        return ConsultationRoute("legal_handoff")
+
+    monkeypatch.setattr(OpenAICompatibleModel, "route_question", route)
+
+    async def exercise() -> None:
+        async with consultation_deployment(ConsultationDeploymentSettings(mode="configured")) as (components, _):
+            assert expected is not None
+            for scene, label in zip(scenes, expected, strict=True):
+                result = await components.workflow.run_consultation(ConsultationTurn("test", "example", scene=scene))
+                assert result.answer is not None
+                assert [card.label for card in result.answer.actions] == ([label] if label else [])
+
+    if expected is None:
+        with pytest.raises(ValueError, match="legal aid action"):
+            asyncio.run(exercise())
+    else:
+        asyncio.run(exercise())
 
 
 @pytest.mark.parametrize("update", ["none", "duplicate_source", "duplicate_document", "replace_link"])

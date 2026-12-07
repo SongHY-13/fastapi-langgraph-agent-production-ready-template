@@ -234,6 +234,7 @@ def test_resolved_query_and_medical_notice_reach_review_before_delivery() -> Non
 def test_support_receives_scene_principles_and_skips_retrieval(scene: Literal["home_psych", "youth_psych"]) -> None:
     """Review a supportive response using the principles approved for this entry."""
     calls: list[str] = []
+    card = AnswerAction(action_code="talk", label="聊聊感受", params={"kind": "prefill_message", "text": "我想再聊一会儿。"})
 
     async def classify(text: str, images: tuple[ValidatedImage, ...]) -> SafetyDecision:
         calls.append("safety")
@@ -247,11 +248,12 @@ def test_support_receives_scene_principles_and_skips_retrieval(scene: Literal["h
     async def draft(scoped: ScopedInput, evidence: tuple[Evidence, ...]) -> Candidate:
         calls.append("draft")
         assert not evidence and scoped.support_principles == "合成沟通原则"
-        return Candidate("听起来这段时间你的压力很大。", ())
+        return Candidate("听起来这段时间你的压力很大。", (), (card,))
 
     async def review(scoped: ScopedInput, answer: Answer) -> bool:
         calls.append("review")
         assert not answer.sources and scoped.support_only
+        assert answer.actions == [card]
         return True
 
     async def unused(*args: object) -> Never:
@@ -259,13 +261,13 @@ def test_support_receives_scene_principles_and_skips_retrieval(scene: Literal["h
 
     workflow = ConsultationWorkflow(
         SafetyGate(classify), unused, draft, review, unused, route_question=route,
-        support_principles={scene: "合成沟通原则"},
+        support_principles={scene: "合成沟通原则"}, scene_actions={scene: (card,)},
     )
     result = asyncio.run(workflow.run_consultation(ConsultationTurn("request", "我好累", scene=scene)))
     assert calls == ["safety", "route", "draft", "review"]
     assert result.answer and result.answer.psychology
     assert result.answer.psychology.model_dump() == {
-        "intent": "support", "emotion": "stress", "service_level": "concern", "recommended_codes": [],
+        "intent": "support", "emotion": "stress", "service_level": "concern", "recommended_codes": ["talk"],
     }
 
 

@@ -12,7 +12,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from app.core.langgraph.consultation_graph import ScopedInput
-from app.schemas.consultation import Answer
+from app.schemas.consultation import Answer, AnswerAction
 from app.services.consultation.openai_compatible import OpenAICompatibleModel
 from app.services.consultation.provider_http import ProviderUnavailable
 from app.services.consultation.safety import ValidatedImage
@@ -61,6 +61,54 @@ def _response(result: object) -> httpx.Response:
             "usage": {"prompt_tokens": 12, "completion_tokens": 4},
         },
     )
+
+
+@pytest.mark.parametrize("selection", [["talk"], ["talk", "reflect"], ["open"], ["other"], ["extra_param"]])
+def test_support_can_offer_one_registered_message_prefill(selection: list[str]) -> None:
+    """Give the drafter only safe scene choices and submit the selected card text for review."""
+    talk = AnswerAction(action_code="talk", label="聊聊我的感受", params={"kind": "prefill_message", "text": "我想再聊一会儿。"})
+    reflect = AnswerAction(action_code="reflect", label="说说压力", params={"kind": "prefill_message", "text": "我想聊聊压力。"})
+    other = talk.model_copy(update={"action_code": "other"})
+    navigate = AnswerAction(action_code="open", label="平台入口", params={"route": "/booking"})
+    extra = talk.model_copy(update={"action_code": "extra_param", "params": {**talk.params, "route": "/booking"}})
+    reviewed: list[list[dict[str, object]]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        instructions = payload["messages"][0]["content"]
+        data = json.loads(payload["messages"][1]["content"])
+        if "draft" in data:
+            assert "params.text" in instructions
+            reviewed.append(data["actions"])
+            return _response({"approved": True})
+        assert "action_choices" in instructions
+        assert data["allowed_action_codes"] == ["talk", "reflect"]
+        assert data["action_choices"] == [
+            {"action_code": card.action_code, "label": card.label, "prefill_text": card.params["text"]}
+            for card in (talk, reflect)
+        ]
+        return _response({"text": "我在听。", "source_ids": [], "medical": False, "action_codes": selection})
+
+    async def exercise() -> None:
+        model = OpenAICompatibleModel(
+            httpx.MockTransport(respond), "http://model/v1", "m",
+            scene_actions={"home_psych": (other,), "youth_psych": (talk, reflect, navigate, extra)},
+        )
+        scoped = ScopedInput("合成输入", (), scene="youth_psych", support_only=True, support_principles="合成原则")
+        answer = Answer(answer_id="a", text="我在听。", actions=[], followups=[], sources=[])
+        if selection == ["talk"]:
+            candidate = await model.draft(scoped, ())
+            assert candidate.actions == (talk,)
+            assert await model.review(scoped, answer.model_copy(update={"actions": list(candidate.actions)}))
+            assert reviewed == [[talk.model_dump(mode="json")]]
+        else:
+            with pytest.raises(ProviderUnavailable):
+                await model.draft(scoped, ())
+            cards = {item.action_code: item for item in (talk, reflect, navigate, other, extra)}
+            assert not await model.review(scoped, answer.model_copy(update={"actions": [cards[code] for code in selection]}))
+            assert not reviewed
+
+    asyncio.run(exercise())
 
 
 @pytest.mark.parametrize(

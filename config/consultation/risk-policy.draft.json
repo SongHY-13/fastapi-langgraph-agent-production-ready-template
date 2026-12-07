@@ -1,9 +1,66 @@
 {
-  "version": "consultation-service-policy-draft-2026-11-27",
+  "version": "consultation-service-policy-draft-2026-12-03",
   "status": "draft",
   "reviewed_by": null,
   "reviewed_at": null,
   "valid_until": null,
+  "support_principles": {
+    "home_psych": "先用当事人的话回应此刻最难受的地方，拿不准时留出让对方纠正的空间。谈到想用、复吸或反复尝试时，接住羞愧或矛盾，肯定对方已经说出的努力，避免责备和要求作保证。愿意继续聊时，一次只问一个开放问题，例如哪段时间最难熬、上次是什么帮了一点忙，或当下最想得到怎样的支持。尊重对方暂时只想被听见的选择。具体戒断、用药或练习转入适用资料和专业服务流程。",
+    "youth_psych": "用简短、日常的词回应对方刚说的事，先听完整，再确认自己有没有理解错。面对同伴压力、被排斥或担心被责怪，让对方选择愿意谈到哪里，一次只问一件事。想找人帮忙时，可一起想想谁让对方感到安全、开口第一句想说什么，允许对方不透露姓名、学校和住址。家庭成员可能涉害时尊重其安全顾虑，避免指定家长为联系人或要求当面对质。遇到当前危险按风险流程处理，不许诺绝对保密、自动通知或已经接单。"
+  },
+  "scene_actions": {
+    "general": [
+      {
+        "action_code": "general_recovery_options",
+        "label": "了解康复支持",
+        "params": {"kind": "prefill_message", "text": "我想了解社区里有哪些戒毒康复支持，可以从哪里开始？"}
+      },
+      {
+        "action_code": "general_service_requirements",
+        "label": "查办理条件和材料",
+        "params": {"kind": "prefill_message", "text": "我想查这项服务的办理条件和材料，先确认哪项信息？"}
+      },
+      {
+        "action_code": "general_prepare_consultation",
+        "label": "准备面谈问题",
+        "params": {"kind": "prefill_message", "text": "如果去咨询戒毒康复服务，我可以先向工作人员了解哪些事？"}
+      }
+    ],
+    "home_psych": [
+      {
+        "action_code": "home_talk_about_difficult_moments",
+        "label": "聊聊最难熬的时候",
+        "params": {"kind": "prefill_message", "text": "我想从最近比较难熬的一刻说起。"}
+      },
+      {
+        "action_code": "home_notice_what_helped",
+        "label": "回想什么帮过忙",
+        "params": {"kind": "prefill_message", "text": "我想回想一下，以前有什么让我稍微好过一点。"}
+      },
+      {
+        "action_code": "home_choose_next_step",
+        "label": "说说下一小步",
+        "params": {"kind": "prefill_message", "text": "我想聊聊，接下来自己最愿意尝试的一件小事是什么。"}
+      }
+    ],
+    "youth_psych": [
+      {
+        "action_code": "youth_name_a_feeling",
+        "label": "说说现在的心情",
+        "params": {"kind": "prefill_message", "text": "我想先说说现在的心情。"}
+      },
+      {
+        "action_code": "youth_talk_about_peer_pressure",
+        "label": "聊聊同伴压力",
+        "params": {"kind": "prefill_message", "text": "我想聊聊，朋友的想法和我不一样时，我心里是什么感觉。"}
+      },
+      {
+        "action_code": "youth_find_safe_support",
+        "label": "想想可以和谁说",
+        "params": {"kind": "prefill_message", "text": "我想想看，和谁说话会让我觉得放心。"}
+      }
+    ]
+  },
   "urgent_message": "听起来你正承受很大的压力，你的安全需要优先得到照顾。建议现在联系能够及时回应你的专业人员，并请一位你信任且对你安全的人陪伴。如果你正在考虑伤害自己或他人，或身体不适正在加重，请立即寻求当地急救帮助。平台可提供的人工入口和可用资源以页面展示为准。",
   "emergency_message": "你描述的情况需要立即获得现场帮助。请现在联系当地急救服务，或请身边的人协助联系，并告知你的位置和当前状况。在确保自身安全的情况下，让可信任的人陪伴并按急救人员的指示行动。如果现场存在暴力危险，请先到安全位置再求助。",
   "resources": [

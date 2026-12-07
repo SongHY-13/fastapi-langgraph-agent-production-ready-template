@@ -241,7 +241,7 @@ class ConsultationWorkflow:
             run.result.answer = self._message("该问题超出本咨询的服务范围。")
             run.unanswered = True
         elif route.kind == "support":
-            if scoped.scene == "general" or not scoped.support_principles or route.medical:
+            if scoped.scene == "general" or not scoped.support_principles.strip() or route.medical:
                 return self._blocked(run)
             run.scoped = replace(scoped, support_only=True)
             return {"outcome": "draft"}
@@ -287,7 +287,15 @@ class ConsultationWorkflow:
                 if (
                     not candidate.text.strip()
                     or (not candidate.source_ids and not scoped.support_only)
-                    or (scoped.support_only and (candidate.medical or candidate.actions))
+                    or (
+                        scoped.support_only
+                        and (
+                            candidate.medical
+                            or candidate.source_ids
+                            or len(candidate.actions) > 1
+                            or any(action.prefill_text is None for action in candidate.actions)
+                        )
+                    )
                     or any(key not in sources for key in candidate.source_ids)
                     or any(action not in self._actions(scoped.scene) for action in candidate.actions)
                 ):

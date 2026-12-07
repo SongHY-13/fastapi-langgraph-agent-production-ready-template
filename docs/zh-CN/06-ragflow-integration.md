@@ -64,6 +64,17 @@ RetrievalResult
 
 ## 3. 按三类资料建库
 
+三个咨询入口共用 RAGFlow 连接和检索节点。同一个物理知识库可以服务多个入口。资料负责人在本服务的发布目录（默认 `config/consultation/publication-catalog.json`）中，给每条文档记录填写顶层字段 `scenes`。RAGFlow 可沿用已有知识库与索引，无需在其管理台登记同名元数据。
+
+| 已审核适用范围 | 文档记录中的写法 |
+| --- | --- |
+| 通用问答 | `"scenes": ["general"]`。旧记录省略字段时沿用此范围。 |
+| 居家戒治心理支持 | `"scenes": ["home_psych"]` |
+| 青少年心理支持 | `"scenes": ["youth_psych"]` |
+| 同一文档经审核适用于两个心理入口 | `"scenes": ["home_psych", "youth_psych"]`，沿用同一条文档绑定。 |
+
+平台在新会话首问指定 `scene`，后续轮次沿用该入口。工作流决定本轮是否需要检索。需要时，后端先按会话场景、发布批次、状态、地域和有效期筛选目录，把允许的 `document_ids` 交给 RAGFlow。允许集合为空时直接返回无依据。命中片段还要匹配允许的数据集和文档绑定，答前再次复核引用。模型负责理解问题，资料的适用范围由审核目录确定。
+
 | 类别 | 初始内容 | 必备业务元数据 |
 | --- | --- | --- |
 | 戒毒康复知识 | 危害识别、成瘾机制、康复科普、家属帮教等经专业审核资料 | 专业审核人/日期、适用对象、风险类别、来源和版本 |
@@ -89,6 +100,7 @@ RetrievalResult
     "document_id": "<RAGFlow document ID>",
     "published_version": "<reviewed release version>",
     "status": "published",
+    "scenes": ["general"],
     "jurisdiction": null,
     "effective_from": "2018-09-18T00:00:00+08:00",
     "effective_until": null

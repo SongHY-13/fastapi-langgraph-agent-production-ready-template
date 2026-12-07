@@ -9,7 +9,7 @@
 | `config/consultation/customer.env.example` | 咨询应用的部署变量样例，复制为同目录 `customer.env` 后填写真实值 |
 | `config/consultation/ragflow-models.example.json` | 运维登记工作单，记录 RAGFlow 模型提供方、模型 ID 和端点 |
 | `config/consultation/publication-catalog.example.json` | 五份已上传资料的登记模板，填写后保存为 `publication-catalog.json` |
-| `config/consultation/risk-policy.draft.json` | 客户同意先试行的四档话术与资源模板，复制为 `risk-policy.json` 后配置本地值守资源 |
+| `config/consultation/risk-policy.draft.json` | 演示用统一策略文件，含风险话术、资源、两个心理入口的沟通原则和三个入口的卡片 |
 
 `customer.env`、`publication-catalog.json`、`risk-policy.json` 和填写后的 `ragflow-models.json` 已加入 Git 忽略规则。工作单采用本项目的说明字段，咨询应用不读取它。运维人员需要在锁定版本的 RAGFlow 界面或官方 API 中落实配置，该 JSON 的 RAGFlow 导入格式尚未验证。
 
@@ -44,12 +44,13 @@ CONSULTATION_MODEL_BASE_URL=http://10.20.30.11:1025/v1
 
 从仓库根目录复制样例，填写数据库、平台身份、RAGFlow 根地址与 API key。按 [知识登记步骤](06-ragflow-integration.md) 填写两份数据集的 ID、五份文档的真实 ID、正式出处及发布数据，并让 `CONSULTATION_PUBLISHED_VERSION` 与目录一致。重排字段使用 RAGFlow 中实际登记的模型 ID。
 
-策略样例显式开启客户已同意的试行方式。把经平台核验的人工、24 小时值守或禁毒服务联系方式添加到本地 `risk-policy.json` 的 `resources`，填写核验记录、有效期及适用范围。服务按既有 `risk.notice` 和任务查询的 `risk.resources` 返回标签和联系方式。正式审核后，填写策略审核记录，将状态改为 `approved` 并关闭 `CONSULTATION_ALLOW_DRAFT_POLICY`。
+试行模板设置 `CONSULTATION_ALLOW_DRAFT_POLICY=true`，直接读取仓库中的 `config/consultation/risk-policy.draft.json`。已有部署沿用 `customer.env` 中的 `CONSULTATION_RISK_POLICY_PATH`；如需使用新预设，将它改为草稿路径，或将 `support_principles` 和 `scene_actions` 合入现有策略。变更策略文件或环境变量后重启咨询进程。
+
+客户正式策略可独立保存为本地 `risk-policy.json`。将平台核验的人工、24 小时值守或禁毒服务联系方式添加到该文件的 `resources`，填写核验记录、有效期及适用范围。服务通过 `risk.notice` 和任务查询的 `risk.resources` 返回标签和联系方式。完成审核后填写 `reviewed_by`、`reviewed_at`、`valid_until`，将状态改为 `approved`，设置实际文件路径并关闭 `CONSULTATION_ALLOW_DRAFT_POLICY`。
 
 ```bash
 cp -n config/consultation/customer.env.example config/consultation/customer.env
 cp -n config/consultation/publication-catalog.example.json config/consultation/publication-catalog.json
-cp -n config/consultation/risk-policy.draft.json config/consultation/risk-policy.json
 # 激活客户已完成 fixture 验证的 Conda/项目环境后执行
 uv run --active --no-sync --env-file config/consultation/customer.env python -m alembic current
 CONSULTATION_MODE=configured uv run --active --no-sync --env-file config/consultation/customer.env python -m app.consultation_main
@@ -67,7 +68,7 @@ CONSULTATION_MODE=configured uv run --active --no-sync --env-file config/consult
 
 启动前检查 `CONSULTATION_MODE=configured`、Qwen 端点、RAGFlow API key、实际数据集 ID、重排注册 ID 和已发布目录。目录至少应包含与本次冒烟问题对应的有效资料。保留样例中的草稿或占位 ID 会导致受控检索无法获取正式证据。客户已有 fixture 进程时，由部署人员按当前进程管理方式切换启动命令。
 
-若平台提供法律援助入口，在 `CONSULTATION_ALLOWED_ACTIONS` 中登记该动作，再将同一编码填入 `CONSULTATION_LEGAL_AID_ACTION_CODE`。缺省时个案仍返回文字引导。配置了编码但未加入白名单时，应用会在启动校验中报错。
+若平台提供法律援助入口，在策略的 `scene_actions` 中为适用场景追加平台动作，再将同一编码填入 `CONSULTATION_LEGAL_AID_ACTION_CODE`。已有环境变量覆盖该场景时，在覆盖清单中追加。缺省时个案仍返回文字引导。编码未登记或绑定了对话预填卡时，应用会在启动校验中报错。
 
 请用已联调的平台身份发送以下文字请求，验证任务查询和 SSE 返回一致。两轮追问使用同一会话和不同的 `client_message_id`。
 
@@ -143,14 +144,17 @@ docker buildx imagetools inspect nats:2.14.2
 
 ## 发布参数和现场对照
 
-启用心理入口前，在 `CONSULTATION_RISK_POLICY_PATH` 指向的审定策略中配置以下字段。每个入口分别验收，平台按准备情况开放入口。
+在 `CONSULTATION_RISK_POLICY_PATH` 指向的策略中维护以下字段。每个入口分别验收，平台按准备情况开放入口。
 
 | 配置位置 | 验收内容 |
 | --- | --- |
-| 策略 `support_principles.home_psych`、`support_principles.youth_psych` | 各自填写负责人审定的沟通原则文本。缺少对应原则时，纯支持分支返回受控回退。 |
+| 策略 `support_principles.home_psych`、`support_principles.youth_psych` | 使用各自的沟通原则起草和审核倾听类回复。演示使用文件中的预设，正式策略由负责人审定。 |
 | 策略 `scene_messages`、`resources[].scenes` | 可按场景配置 `urgent` 和 `emergency` 固定话术，缺省继承全局话术。资源须显式列出适用的心理入口，缺省只用于 `general`。核对有效期、值班人及未成年人保护流程。 |
 | 策略 `direct_disclosures` | 可为审定的完整表达配置 `text`、`scenes`、`level` 和 `signal`。用直接表达与否定、引用、既往等近似表达分别验收。 |
-| 目录 `scenes` 与环境变量 `CONSULTATION_SCENE_ACTIONS` | 资料写明适用入口，缺省限通用场景。动作按入口配置 `action_code`、`label`、`params`，逐个验证小程序能打开对应内容。 |
+| 策略 `scene_actions` | 每个场景维护一组含 `action_code`、`label`、`params` 的卡片。预填卡的 `params.kind` 为 `prefill_message`，小程序点击后把 `params.text` 填入输入框，用户编辑并确认发送。预填卡无需外部链接和动作数据库。 |
+| 发布目录中每份资料的 `scenes` | 在 `CONSULTATION_CATALOG_PATH` 指向的 JSON 中写明资料经审核可供哪些入口使用；缺省只供 `general`。 |
+
+已有部署可用 `CONSULTATION_SCENE_ACTIONS` 覆盖指定场景的整组卡片，通用入口也兼容旧变量 `CONSULTATION_ALLOWED_ACTIONS`。显式设置空数组会关闭对应场景的卡片。切换到文件预设时，移除相应的环境覆盖项，同时检查服务进程已导出的变量。平台接入预约、页面跳转等业务动作时，在该场景动作清单登记编码并由小程序映射实际页面。
 
 按《06：RAGFlow 检索工具与知识发布设计》第 11 节核对候选版本、目录路径、物理库白名单和索引。登记模型版本、重排配置、超时、并发数及裁决复用开关。用同一批输入和目录先采集五次调用的基线；若使用同版程序关闭复用并设并发为 1，只能衡量这些开关的影响，不能分离两个程序版本的差异。
 

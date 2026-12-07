@@ -13,7 +13,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationErro
 
 from app.core.langgraph.consultation_graph import ScopedInput
 from app.schemas.consultation import RiskNotice, RiskResource, RiskSignal, Scene
-from app.services.consultation.deployment import DeploymentPolicy
+from app.services.consultation.deployment import ActionList, DeploymentPolicy
 from app.services.consultation.diagnostics import record_reason
 from app.services.consultation.openai_compatible import OpenAICompatibleModel
 from app.services.consultation.prompts import SAFETY_ASSESSMENT_PROMPT
@@ -89,6 +89,7 @@ class RiskPolicyConfig(PolicyModel):
     direct_disclosures: tuple[DirectDisclosure, ...] = ()
     scene_messages: dict[Scene, SceneMessages] = Field(default_factory=dict)
     support_principles: dict[Scene, str] = Field(default_factory=dict)
+    scene_actions: dict[Scene, ActionList] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def require_review_record(self) -> Self:
@@ -219,4 +220,5 @@ def build_policy(model: OpenAICompatibleModel, transport: httpx.AsyncBaseTranspo
         revision=policy.revision,
         classify_for_scene=policy.classify_for_scene,
         support_principles=config.support_principles,
+        scene_actions=config.scene_actions,
     )

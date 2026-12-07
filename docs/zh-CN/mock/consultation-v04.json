@@ -491,13 +491,17 @@
         "payload": {
           "answer_id": "ans_8",
           "sources": [],
-          "actions": [],
+          "actions": [{
+            "action_code": "home_talk_about_difficult_moments",
+            "label": "聊聊最难熬的时候",
+            "params": {"kind": "prefill_message", "text": "我想从最近比较难熬的一刻说起。"}
+          }],
           "followups": [],
           "psychology": {
             "intent": "support",
             "emotion": "stress",
             "service_level": "routine",
-            "recommended_codes": []
+            "recommended_codes": ["home_talk_about_difficult_moments"]
           }
         },
         "request_id": "req_events_gen_8"
@@ -519,13 +523,17 @@
       "answer": {
         "answer_id": "ans_8",
         "sources": [],
-        "actions": [],
+        "actions": [{
+          "action_code": "home_talk_about_difficult_moments",
+          "label": "聊聊最难熬的时候",
+          "params": {"kind": "prefill_message", "text": "我想从最近比较难熬的一刻说起。"}
+        }],
         "followups": [],
         "psychology": {
           "intent": "support",
           "emotion": "stress",
           "service_level": "routine",
-          "recommended_codes": []
+          "recommended_codes": ["home_talk_about_difficult_moments"]
         },
         "text": "听起来你很累。你最希望有人听你说说哪件事？"
       },

@@ -12,7 +12,7 @@ import httpx
 from langfuse import Langfuse
 from psycopg import AsyncConnection, Error
 from psycopg.conninfo import make_conninfo
-from pydantic import Field, SecretStr, StringConstraints, TypeAdapter, ValidationError, model_validator
+from pydantic import AfterValidator, Field, SecretStr, StringConstraints, TypeAdapter, ValidationError, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.core.config import Environment, settings
@@ -30,6 +30,20 @@ from app.services.consultation.safety import ContextualSafetyClassifier, SafetyC
 
 
 type Nonblank = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+def _validate_action_list(actions: tuple[AnswerAction, ...]) -> tuple[AnswerAction, ...]:
+    if len({action.action_code for action in actions}) != len(actions):
+        raise ValueError("consultation action codes must be unique within each scene")
+    for action in actions:
+        if not action.action_code.strip() or not action.label.strip():
+            raise ValueError("consultation action codes and labels must be nonblank")
+        if action.params.get("kind") == "prefill_message" and action.prefill_text is None:
+            raise ValueError("consultation prefill actions require only a kind and nonblank message text")
+    return actions
+
+
+type ActionList = Annotated[tuple[AnswerAction, ...], AfterValidator(_validate_action_list)]
 
 
 class ConsultationDeploymentSettings(BaseSettings):
@@ -79,8 +93,8 @@ class ConfiguredProviders(BaseSettings):
     catalog_path: Path
     published_version: Nonblank
     region: Nonblank | None = None
-    allowed_actions: tuple[AnswerAction, ...] = ()
-    scene_actions: dict[Scene, tuple[AnswerAction, ...]] = Field(default_factory=dict)
+    allowed_actions: ActionList = ()
+    scene_actions: dict[Scene, ActionList] = Field(default_factory=dict)
     legal_aid_action_code: Nonblank | None = None
     allow_insecure_provider_http: bool = False
     safety_timeout_seconds: float = Field(default=65, gt=0, le=610)
@@ -88,11 +102,7 @@ class ConfiguredProviders(BaseSettings):
 
     @model_validator(mode="after")
     def require_provider_budget(self) -> "ConfiguredProviders":
-        """Validate the routing configuration and reserve time for provider calls."""
-        if self.legal_aid_action_code is not None and not any(
-            action.action_code == self.legal_aid_action_code for action in self.allowed_actions
-        ):
-            raise ValueError("consultation legal aid action must be in the platform action allowlist")
+        """Reserve time for the configured provider calls."""
         if self.safety_timeout_seconds < 2 * self.model_timeout_seconds:
             raise ValueError("safety timeout must cover two model calls for image input")
         if (
@@ -115,6 +125,7 @@ class DeploymentPolicy:
     revision: Callable[[], str | None] | None = None
     classify_for_scene: SceneSafetyClassifier | None = None
     support_principles: dict[Scene, str] = field(default_factory=dict)
+    scene_actions: dict[Scene, tuple[AnswerAction, ...]] = field(default_factory=dict)
 
 
 type PolicyBuilder = Callable[[OpenAICompatibleModel, httpx.AsyncBaseTransport], DeploymentPolicy]
@@ -219,6 +230,9 @@ async def consultation_deployment(
         ragflow_key = providers.ragflow_api_key.get_secret_value()
         if not ragflow_key.strip():
             raise ValueError("consultation RAGFlow key must be nonblank")
+        scene_actions = providers.scene_actions.copy()
+        if "allowed_actions" in providers.model_fields_set:
+            scene_actions.setdefault("general", providers.allowed_actions)
         model = OpenAICompatibleModel(
             transport,
             _provider_url(
@@ -239,7 +253,7 @@ async def consultation_deployment(
             route_max_output_tokens=providers.route_max_output_tokens,
             draft_max_output_tokens=providers.draft_max_output_tokens,
             review_max_output_tokens=providers.review_max_output_tokens,
-            scene_actions=providers.scene_actions,
+            scene_actions=scene_actions,
             temperature=providers.model_temperature,
             top_p=providers.model_top_p,
             trace_client=trace_client,
@@ -252,6 +266,18 @@ async def consultation_deployment(
         policy = cast(PolicyBuilder, builder)(model, transport)
         if not isinstance(policy, DeploymentPolicy) or not callable(policy.classify) or not callable(policy.in_scope):
             raise RuntimeError("consultation policy module must supply reviewed safety and scope adapters")
+        # Keep the model instance already bound to the policy's routing and safety callbacks.
+        for scene, actions in policy.scene_actions.items():
+            scene_actions.setdefault(scene, actions)
+        if providers.legal_aid_action_code is not None:
+            legal_actions = [
+                action
+                for actions in scene_actions.values()
+                for action in actions
+                if action.action_code == providers.legal_aid_action_code
+            ]
+            if not legal_actions or any(action.prefill_text is not None for action in legal_actions):
+                raise ValueError("consultation legal aid action must be an allowlisted platform action")
         ragflow = RAGFlow(
             transport,
             load_catalog,

@@ -131,6 +131,10 @@ def test_scene_mock_replay_and_legacy_shapes() -> None:
             assert case["submit"]["scene"] == name
             assert metadata["psychology"]["recommended_codes"] == [item["action_code"] for item in metadata["actions"]]
     assert cases["home_psych"]["result"]["answer"]["sources"] == []
+    policy = json.loads((root / "config/consultation/risk-policy.draft.json").read_text(encoding="utf-8"))
+    (card,) = cases["home_psych"]["result"]["answer"]["actions"]
+    assert card in policy["scene_actions"]["home_psych"]
+    assert contract.AnswerAction.model_validate(card).prefill_text
     assert cases["youth_psych"]["result"]["answer"]["sources"]
     conflict = cases["scene_conflict"]
     assert conflict["session_id"] == cases["home_psych"]["session_id"]
